@@ -16,14 +16,15 @@ never deletes anything. This script, run with its TOML settings file as argument
 6. Weekly only: remove the deleted tracks from Navidrome's missing files.
 7. Delete the trash folders older than the trash delay, removing their tracks from Navidrome's missing files only then:
    until that point, a track moved back to its old path gets its stars and play counts back. This relies on Navidrome
-   keeping missing files (`Scanner.PurgeMissing = "never"`, its default).
+   keeping missing files (`Scanner.PurgeMissing = "never"`, its default) (D-04).
 
 Two modes:
 - weekly (no flag), run just before Explo: every step above;
 - `--frequent`, run every few minutes by a timer: every step but the weekly ones. Does nothing while the weekly service
   runs or Navidrome scans, so it never races Explo or a scan; the next run catches up.
 
-Standard library only: it runs on the server's own Python.
+Standard library only: it runs on the server's own Python. Deleting shares this script for convenience, and could move to
+one of its own (D-01). Why it is this way: `docs/decisions/`.
 """
 
 import argparse
@@ -319,7 +320,7 @@ def move_file(source: pathlib.Path, target: pathlib.Path) -> None:
     Within one drive, a rename. Across drives, copy under a hidden name Navidrome skips, check the size, then rename:
     the keep folder and the trash may be on a remote drive, and an interrupted copy must not look like a finished one.
     The copy is of the contents only: on a drive whose files all belong to another user, such as an rclone mount, setting
-    the mode or the times is refused (EPERM).
+    the mode or the times is refused (EPERM) (D-05).
 
     Args:
         source: The file to move.
@@ -554,7 +555,7 @@ def delete_missing(navidrome: Navidrome, ids: list[str]) -> None:
         navidrome: The logged-in API.
         ids: The tracks' ids; none, nothing happens.
     """
-    # Without ids, Navidrome would remove every missing track
+    # Without ids, Navidrome would remove every missing track (D-04)
     if ids:
         navidrome.api("DELETE", "/api/missing", query=[("id", song_id) for song_id in ids])
 
@@ -567,7 +568,7 @@ def remove_missing(navidrome: Navidrome, discovery_id: int) -> None:
         discovery_id: The discovery library's id.
     """
     missing = list_missing(navidrome, [("library_id", str(discovery_id))])
-    # Filtered again: another library's missing files may only be its drive briefly down
+    # Filtered again: another library's missing files may only be its drive briefly down (D-04)
     ids = [str(song["id"]) for song in missing if song.get("libraryId") == discovery_id]
     delete_missing(navidrome, ids)
     logger.info("Removed %d missing tracks from the discovery library", len(ids))
@@ -669,7 +670,7 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         frequent: Run as the frequent mode: skip the weekly steps, and do nothing while the weekly service runs, another
             run holds the lock or Navidrome scans.
     """
-    # A frequent run never runs during the weekly run, Explo included
+    # A frequent run never runs during the weekly run, Explo included (D-05)
     if frequent and not is_service_idle(settings.weekly_service):
         return
     # The weekly run waits for a frequent run to finish; a frequent run gives up if the lock is taken

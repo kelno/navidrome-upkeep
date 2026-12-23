@@ -67,4 +67,6 @@ uv run basedpyright
 uv run pytest
 ```
 
+Why the script is the way it is: the decision records in [`docs/decisions/`](docs/decisions/README.md).
+
 The tests run the script against a fake Navidrome and a fake `systemctl`, on temporary folders, so they need Linux (or WSL). CI runs all of the above on each push.
