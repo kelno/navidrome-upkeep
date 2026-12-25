@@ -7,9 +7,11 @@ import errno
 import fcntl
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import threading
+import typing
 import urllib.parse
 
 import pytest
@@ -340,13 +342,6 @@ def rename_across_drives(self: pathlib.Path, target: pathlib.Path) -> None:
     raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
 
 
-def test_the_weekly_run_keeps_the_missing_entries_of_trashed_tracks(env: Env) -> None:
-    trashed(env, env.discovery / "Weekly/z.flac", 3)
-    env.state.missing = [{"id": "Z", "libraryId": 2, "path": "Weekly/z.flac"}, {"id": "Y", "libraryId": 2, "path": "Weekly/y.flac"}]
-    env.run(frequent=False)
-    assert env.state.deleted_missing == ["Y"]
-
-
 def test_a_track_trashed_again_keeps_its_missing_entry(env: Env) -> None:
     old = trashed(env, env.main / "x.flac", 31)
     recent = trashed(env, env.main / "x.flac", 3)
@@ -417,11 +412,22 @@ def test_a_track_with_the_longest_name_is_kept_across_drives(env: Env, monkeypat
     assert (env.keep / "Weekly" / name).read_bytes() == b"long"
 
 
-def test_the_weekly_run_spares_a_discovery_track_it_could_not_trash(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize("starred", [True, False])
+def test_the_weekly_run_spares_a_discovery_track_it_could_not_trash(
+    env: Env, monkeypatch: pytest.MonkeyPatch, *, full: bool, starred: bool
+) -> None:
     env.state.entries = [entry("Weekly/a.flac", library=2)]
+    if starred:
+        # Even with a copy already kept, which would make the discovery one go
+        env.state.starred = ["Weekly/a.flac"]
+        (env.keep / "Weekly").mkdir()
+        (env.keep / "Weekly/a.flac").write_bytes(b"a" * 100)
 
     def copy_nothing(_source: pathlib.Path, target: pathlib.Path) -> None:
         target.write_bytes(b"")
+        if full:
+            raise OSError(errno.ENOSPC, "No space left", str(target))
 
     with monkeypatch.context() as patched:
         patched.setattr(pathlib.Path, "rename", rename_across_drives)
@@ -443,19 +449,62 @@ def test_the_weekly_run_spares_a_discovery_track_already_in_todays_trash(env: En
     assert earlier.exists()
 
 
-def test_a_trash_that_cannot_be_read_removes_no_missing_entry(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    trashed(env, env.discovery / "Weekly/z.flac", 3)
-    env.state.missing = [{"id": "Z", "libraryId": 2, "path": "Weekly/z.flac"}]
-    walk = pathlib.Path.walk
+def test_the_weekly_run_spares_a_starred_track_whose_place_is_taken(env: Env) -> None:
+    (env.keep / "Weekly").mkdir()
+    (env.keep / "Weekly/a.flac").write_bytes(b"other")
+    env.state.starred = ["Weekly/a.flac"]
+    env.run(frequent=False)
+    assert (env.discovery / "Weekly/a.flac").read_bytes() == b"a" * 100
+    assert (env.keep / "Weekly/a.flac").read_bytes() == b"other"
+    assert not (env.discovery / "Weekly/b.flac").exists()
 
-    def fail_in_the_trash(
-        self: pathlib.Path, *, on_error: collections.abc.Callable[[OSError], object] | None = None
-    ) -> collections.abc.Iterator[tuple[pathlib.Path, list[str], list[str]]]:
-        if self.is_relative_to(env.trash) and on_error is not None:
-            on_error(OSError(errno.EIO, "drive down", str(self)))
-        return walk(self, on_error=on_error)
 
-    monkeypatch.setattr(pathlib.Path, "walk", fail_in_the_trash)
-    with pytest.raises(OSError, match="drive down"):
-        env.run(frequent=False)
+def fail_to_stat(monkeypatch: pytest.MonkeyPatch, broken: pathlib.Path) -> None:
+    """Make a folder, and all it holds, answer with an I/O error."""
+    real_stat, real_scandir, real_listdir = os.stat, os.scandir, os.listdir
+
+    def check(path: object) -> None:
+        if isinstance(path, str | os.PathLike) and pathlib.Path(os.fsdecode(path)).is_relative_to(broken):
+            raise OSError(errno.EIO, "drive down", str(path))
+
+    def stat(path: str, *args: typing.Any, **kwargs: typing.Any) -> object:
+        check(path)
+        return real_stat(path, *args, **kwargs)
+
+    def scandir(path: str = ".") -> object:
+        check(path)
+        return real_scandir(path)
+
+    def listdir(path: str = ".") -> object:
+        check(path)
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os, "listdir", listdir)
+
+
+@pytest.mark.parametrize("broken", ["", "3", "3/deep"])
+def test_a_trash_that_cannot_be_read_removes_no_missing_entry(env: Env, monkeypatch: pytest.MonkeyPatch, broken: str) -> None:
+    old = trashed(env, env.main / "Artist/x.flac", 31)
+    recent = trashed(env, env.main / "Artist/x.flac", 3)
+    env.state.missing = [{"id": "X", "libraryId": 1, "path": "Artist/x.flac"}]
+    day_folder = env.trash / (navidrome_upkeep.today() - datetime.timedelta(days=3)).isoformat()
+    with monkeypatch.context() as patched:
+        fail_to_stat(patched, {"": env.trash, "3": day_folder, "3/deep": recent.parent}[broken])
+        with pytest.raises(OSError, match="drive down"):
+            env.run(frequent=True)
     assert env.state.deleted_missing == []
+    assert old.exists()
+
+
+def test_a_library_that_cannot_be_read_drops_no_track_from_the_playlist(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    (env.main / "Artist").mkdir()
+    (env.main / "Artist/x.flac").write_bytes(b"x")
+    env.state.entries = [entry("Artist/x.flac")]
+    with monkeypatch.context() as patched:
+        fail_to_stat(patched, env.main / "Artist")
+        with pytest.raises(OSError, match="drive down"):
+            env.run(frequent=True)
+    assert env.state.entries
+    assert not env.state.scans
