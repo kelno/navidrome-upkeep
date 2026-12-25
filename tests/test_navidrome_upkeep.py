@@ -465,6 +465,51 @@ def test_an_undo_holds_over_the_owners_delete_playlist_and_todays_trash(asked: E
     assert env.state.requests[RESTORE_ID] == []
 
 
+def test_an_undo_holds_after_a_run_that_stopped_before_clearing_the_playlist(asked: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = asked
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests[REMOVE_ID] = [entry("x.flac")]
+
+    def fail(_navidrome: object, _playlist_id: str, entry_ids: list[str]) -> None:
+        if entry_ids:
+            raise OSError(errno.ECONNREFUSED, "Navidrome is down")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, "take_out", fail)
+        with pytest.raises(OSError, match="Navidrome is down"):
+            env.run(frequent=True)
+    env.state.requests[RESTORE_ID] = [entry("x.flac")]
+    for _ in range(3):
+        env.run(frequent=True)
+        assert (env.main / "x.flac").exists()
+    assert env.state.requests == {REMOVE_ID: [], RESTORE_ID: []}
+
+
+@pytest.mark.parametrize("content", ["", "null", "[1]"])
+def test_an_unreadable_record_stops_nothing(asked: Env, content: str) -> None:
+    env = asked
+    trashed(env, env.main / "y.flac", 0)
+    day_folder = env.trash / navidrome_upkeep.today().isoformat()
+    (day_folder / navidrome_upkeep.TRASH_RECORD).write_text(content)
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests = {REMOVE_ID: [entry("x.flac")], RESTORE_ID: [entry("y.flac", song="Y")]}
+    env.run(frequent=False)
+    assert (env.main / "y.flac").exists()
+    assert not (env.main / "x.flac").exists()
+    assert (day_folder / f"{navidrome_upkeep.TRASH_RECORD}.unreadable").read_text() == content
+    assert list(navidrome_upkeep.read_trash_record(day_folder).values()) == ["S"]
+
+
+def test_a_track_twice_in_a_playlist_is_trashed_once(asked: Env, caplog: pytest.LogCaptureFixture) -> None:
+    env = asked
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests[REMOVE_ID] = [entry("x.flac"), {**entry("x.flac"), "id": "2"}]
+    env.run(frequent=True)
+    assert not (env.main / "x.flac").exists()
+    assert env.state.requests[REMOVE_ID] == []
+    assert "Couldn't trash" not in caplog.text
+
+
 @pytest.mark.parametrize("frequent", [True, False])
 def test_a_discovery_track_comes_back_in_the_keep_folder(asked: Env, *, frequent: bool) -> None:
     env = asked
@@ -555,6 +600,8 @@ def test_a_track_moved_since_the_last_scan_stays_asked_for(asked: Env) -> None:
     env.state.requests[REMOVE_ID] = [entry("moved.flac")]
     env.run(frequent=True)
     assert env.state.requests[REMOVE_ID]
+    # So that the next run knows where it went
+    assert env.state.scans == [["1:."]]
     env.state.requests[REMOVE_ID] = [{**entry("moved.flac"), "missing": True}]
     env.run(frequent=True)
     assert env.state.requests[REMOVE_ID] == []

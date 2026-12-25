@@ -594,12 +594,17 @@ def trashed_paths(day_folder: pathlib.Path) -> set[pathlib.Path]:
     Returns:
         The old paths.
     """
-    record = day_folder / TRASH_RECORD
-    return {pathlib.Path("/") / file.relative_to(day_folder) for file in day_folder.rglob("*") if file.is_file() and file != record}
+    return {
+        pathlib.Path("/") / file.relative_to(day_folder)
+        for file in day_folder.rglob("*")
+        if file.is_file() and not (file.parent == day_folder and file.name.startswith(TRASH_RECORD))
+    }
 
 
 def read_trash_record(day_folder: pathlib.Path) -> dict[str, str]:
     """The Navidrome ids of a day folder's tracks, by old path, in the order they were trashed.
+
+    An unreadable record is set aside, under another name, and counts as none: its tracks are then found by their path.
 
     Args:
         day_folder: The day folder.
@@ -608,7 +613,15 @@ def read_trash_record(day_folder: pathlib.Path) -> dict[str, str]:
         The ids, none for a folder without a record.
     """
     record = day_folder / TRASH_RECORD
-    return typing.cast("dict[str, str]", json.loads(record.read_text())) if record.is_file() else {}
+    if not record.is_file():
+        return {}
+    try:
+        return typing.cast("dict[str, str]", dict(json.loads(record.read_text())))
+    except (ValueError, TypeError):
+        aside = free_name(record.with_name(f"{TRASH_RECORD}.unreadable"))
+        logger.exception("Unreadable record, set aside as %s", aside)
+        record.replace(aside)
+        return {}
 
 
 def write_trash_record(day_folder: pathlib.Path, ids: dict[str, str]) -> None:
@@ -720,12 +733,12 @@ def restore_listed(
 
 
 def move_to_trash(
-    moves: list[tuple[Json, pathlib.Path]], day_folder: pathlib.Path, folders: dict[int, pathlib.Path], pending_scan: pathlib.Path
+    moves: dict[pathlib.Path, list[Json]], day_folder: pathlib.Path, folders: dict[int, pathlib.Path], pending_scan: pathlib.Path
 ) -> list[str]:
     """Move tracks to a day folder of the trash, and record their ids there.
 
     Args:
-        moves: Each track's playlist entry and path.
+        moves: Each track's playlist entries, by its path: a playlist can hold a track twice.
         day_folder: The day folder.
         folders: Each library's folder, by library id.
         pending_scan: The pending scans file.
@@ -733,7 +746,7 @@ def move_to_trash(
     Returns:
         The ids of the entries whose track was moved.
     """
-    ids = {str(source): str(entry["mediaFileId"]) for entry, source in moves if entry.get("mediaFileId")}
+    ids = {str(source): str(entry["mediaFileId"]) for source, entries in moves.items() if (entry := entries[0]).get("mediaFileId")}
     try:
         # Before the moves: an id recorded for a file that isn't there does nothing, a file without its id could be lost track of
         if ids:
@@ -742,7 +755,7 @@ def move_to_trash(
         logger.exception("Couldn't write the record of %s, tracks left in the playlist", day_folder)
         return []
     done: list[str] = []
-    for entry, source in moves:
+    for source, entries in moves.items():
         add_pending_scans(pending_scan, [scan_target(source, folders)])
         try:
             move_file(source, day_folder / source.relative_to("/"))
@@ -750,7 +763,7 @@ def move_to_trash(
             logger.exception("Couldn't trash %s, left in the playlist", source)
             continue
         logger.info("Trashed %s", source)
-        done.append(str(entry["id"]))
+        done += [str(entry["id"]) for entry in entries]
     return done
 
 
@@ -768,7 +781,7 @@ def trash_listed(
     Args:
         navidrome: The logged-in API.
         playlist: The delete playlist's id and entries.
-        undone: Tracks asked to be put back: one still in place is only taken out of the playlist.
+        undone: Tracks asked to be put back: only taken out of the playlist, never moved.
         folders: Each library's folder, by library id.
         settings: The settings, with a trash folder.
 
@@ -782,18 +795,21 @@ def trash_listed(
     day_folder = typing.cast("pathlib.Path", settings.trash_path) / today().isoformat()
     done: list[str] = []
     spared: set[pathlib.Path] = set()
-    moves: list[tuple[Json, pathlib.Path]] = []
+    moves: dict[pathlib.Path, list[Json]] = {}
     for entry in entries:
         source = listed_path(entry, folders)
         if source is None:
             continue
         if not source.is_file():
-            if entry.get("missing"):
+            # Asked to be put back: trashed by a run that stopped before taking it out, or gone. Left here, it would be trashed
+            # again once it's back
+            if entry.get("missing") or source in undone:
                 logger.info("Not on disk, taken out of the playlist: %s", source)
                 done.append(str(entry["id"]))
             else:
-                # Moved by someone since the last scan: the next one finds where, or marks the track as missing
-                logger.info("Not on disk, left in the playlist until Navidrome scans its folder: %s", source)
+                # Moved by someone since the last scan: this one finds where, or marks the track as missing
+                logger.info("Not on disk, left in the playlist for the next run, after a rescan of its folder: %s", source)
+                add_pending_scans(settings.pending_scan_file, [scan_target(source, folders)])
         elif source in undone:
             logger.info("Asked to be put back before it was trashed, left in place: %s", source)
             spared.add(source)
@@ -801,7 +817,7 @@ def trash_listed(
         elif (day_folder / source.relative_to("/")).exists():
             logger.warning("Already in today's trash, left in the playlist: %s", source)
         else:
-            moves.append((entry, source))
+            moves.setdefault(source, []).append(entry)
     done += move_to_trash(moves, day_folder, folders, settings.pending_scan_file)
     take_out(navidrome, playlist_id, done)
     return spared
