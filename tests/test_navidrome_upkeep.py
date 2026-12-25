@@ -508,3 +508,28 @@ def test_a_library_that_cannot_be_read_drops_no_track_from_the_playlist(env: Env
             env.run(frequent=True)
     assert env.state.entries
     assert not env.state.scans
+
+
+@pytest.mark.parametrize("starred", [True, False])
+def test_a_place_that_cannot_be_read_once_is_not_taken_for_a_free_one(env: Env, monkeypatch: pytest.MonkeyPatch, *, starred: bool) -> None:
+    if starred:
+        taken = env.keep / "Weekly/a.flac"
+        taken.parent.mkdir()
+        taken.write_bytes(b"0")
+        env.state.starred = ["Weekly/a.flac"]
+    else:
+        taken = trashed(env, env.discovery / "Weekly/a.flac", 0)
+        env.state.entries = [entry("Weekly/a.flac", library=2)]
+    real_stat = os.stat
+    failures = [OSError(errno.EIO, "drive down")]
+
+    def stat(path: str, *args: typing.Any, **kwargs: typing.Any) -> object:
+        if failures and str(path) == str(taken.resolve()) and kwargs.get("follow_symlinks", True):
+            raise failures.pop()
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    with pytest.raises(OSError, match="drive down"):
+        env.run(frequent=False)
+    assert taken.read_bytes() == b"0"
+    assert (env.discovery / "Weekly/a.flac").exists()

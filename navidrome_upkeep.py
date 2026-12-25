@@ -15,8 +15,8 @@ never deletes anything. This script, run with its TOML settings file as argument
    one scan stays the same track for Navidrome.
 6. Weekly only: remove the deleted tracks from Navidrome's missing files.
 7. Delete the trash folders older than the trash delay, removing their tracks from Navidrome's missing files only then:
-   until that point, a track moved back to its old path gets its stars and play counts back. This relies on Navidrome
-   keeping missing files (`Scanner.PurgeMissing = "never"`, its default) (D-04).
+   until that point, a track moved back to its old path gets its stars and play counts back, one of the discovery
+   library only until the next weekly run (step 6). This relies on Navidrome keeping missing files (`Scanner.PurgeMissing = "never"`, its default) (D-04).
 
 Two modes:
 - weekly (no flag), run just before Explo: every step above;
@@ -405,10 +405,10 @@ def keep_starred(
         target = inside(keep / relative, keep)
         if source in still_to_trash:
             continue
-        if not source.is_file():
+        if is_gone(source):
             logger.warning("Starred but not on disk, skipped: %s", source)
             continue
-        if target.exists():
+        if not is_gone(target):
             if target.stat().st_size != source.stat().st_size:
                 logger.warning("Another file is already at %s: %s stays where it is", target, source)
                 left.add(source)
@@ -479,7 +479,7 @@ def trash_listed(
     left: set[pathlib.Path] = set()
     for source, (entry_ids, scan_target) in moves.items():
         target = day_folder / source.relative_to("/")
-        if target.exists():
+        if not is_gone(target):
             logger.warning("Already in today's trash, left in the playlist: %s", target)
             left.add(source)
             continue
@@ -513,7 +513,7 @@ def empty_folder(folder: pathlib.Path, spared: set[pathlib.Path]) -> None:
             empty_folder(child, {file for file in spared if file.is_relative_to(child.resolve())})
         else:
             shutil.rmtree(child)
-    logger.info("Emptied %s, except %d files", folder, len(spared))
+    logger.info("Emptied %s, but for the tracks still to trash or keep", folder)
 
 
 def is_scanning(navidrome: Navidrome) -> bool:
