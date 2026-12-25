@@ -14,7 +14,7 @@ Written against Navidrome 0.64, with the discovery folder added as a second libr
 
 Run with its settings file as argument, in one of two modes:
 
-- **weekly** (`navidrome_upkeep.py settings.toml`), just before Explo, for example as the Explo service's `ExecStartPre`: keeps the starred tracks, trashes the delete playlist's, empties the discovery folder, rescans, then removes the deleted tracks from Navidrome's missing files. If anything fails, it stops before deleting anything, and the service fails too.
+- **weekly** (`navidrome_upkeep.py settings.toml`), just before Explo, for example as the Explo service's `ExecStartPre`: trashes the delete playlist's tracks, keeps the starred ones, empties the discovery folder, rescans, then removes the deleted tracks from Navidrome's missing files. A discovery track that couldn't be trashed stays there for the next run. If anything else fails, it stops before deleting anything, and the service fails too.
 - **frequent** (`navidrome_upkeep.py --frequent settings.toml`), every few minutes from a systemd timer: everything but emptying the discovery folder. It does nothing while the weekly service runs, while another run holds the lock, or while Navidrome scans; the next run catches up.
 
 Navidrome only notices a moved file when it rescans. The script rescans only the folders it changed, never a whole library. A track moved between libraries within one scan stays the same track for Navidrome, with its play counts, playlist entries and star.

@@ -361,16 +361,23 @@ def test_a_track_both_starred_and_to_delete_is_trashed(env: Env) -> None:
     env.state.starred = ["Weekly/a.flac"]
     env.state.entries = [entry("Weekly/a.flac", library=2)]
     env.run(frequent=True)
+    day_folder = env.trash / navidrome_upkeep.today().isoformat()
+    assert (day_folder / (env.discovery / "Weekly/a.flac").resolve().relative_to("/")).read_bytes() == b"a" * 100
     assert not (env.discovery / "Weekly/a.flac").exists()
     assert not (env.keep / "Weekly/a.flac").exists()
 
 
-def test_a_track_moved_since_the_last_scan_stays_in_the_playlist(env: Env) -> None:
+def test_a_track_renamed_since_the_last_scan_stays_in_the_playlist_until_a_rescan(env: Env) -> None:
     env.state.entries = [entry("moved.flac")]
     env.run(frequent=True)
     assert env.state.entries
-    # So that the next run knows where it went
     assert env.state.scans == [["1:."]]
+    # The rescan found it under its new name
+    (env.main / "renamed.flac").write_bytes(b"x")
+    env.state.entries = [entry("renamed.flac")]
+    env.run(frequent=True)
+    assert not (env.main / "renamed.flac").exists()
+    # Or not at all
     env.state.entries = [{**entry("moved.flac"), "missing": True}]
     env.run(frequent=True)
     assert env.state.entries == []
@@ -408,3 +415,47 @@ def test_a_track_with_the_longest_name_is_kept_across_drives(env: Env, monkeypat
     monkeypatch.setattr(pathlib.Path, "rename", rename_across_drives)
     env.run(frequent=True)
     assert (env.keep / "Weekly" / name).read_bytes() == b"long"
+
+
+def test_the_weekly_run_spares_a_discovery_track_it_could_not_trash(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.state.entries = [entry("Weekly/a.flac", library=2)]
+
+    def copy_nothing(_source: pathlib.Path, target: pathlib.Path) -> None:
+        target.write_bytes(b"")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pathlib.Path, "rename", rename_across_drives)
+        patched.setattr(shutil, "copyfile", copy_nothing)
+        env.run(frequent=False)
+    assert [file.name for file in env.discovery.rglob("*") if file.is_file()] == ["a.flac"]
+    assert env.state.entries
+    env.run(frequent=False)
+    day_folder = env.trash / navidrome_upkeep.today().isoformat()
+    assert (day_folder / (env.discovery / "Weekly/a.flac").resolve().relative_to("/")).read_bytes() == b"a" * 100
+    assert list(env.discovery.iterdir()) == []
+
+
+def test_the_weekly_run_spares_a_discovery_track_already_in_todays_trash(env: Env) -> None:
+    earlier = trashed(env, env.discovery / "Weekly/a.flac", 0)
+    env.state.entries = [entry("Weekly/a.flac", library=2)]
+    env.run(frequent=False)
+    assert (env.discovery / "Weekly/a.flac").exists()
+    assert earlier.exists()
+
+
+def test_a_trash_that_cannot_be_read_removes_no_missing_entry(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    trashed(env, env.discovery / "Weekly/z.flac", 3)
+    env.state.missing = [{"id": "Z", "libraryId": 2, "path": "Weekly/z.flac"}]
+    walk = pathlib.Path.walk
+
+    def fail_in_the_trash(
+        self: pathlib.Path, *, on_error: collections.abc.Callable[[OSError], object] | None = None
+    ) -> collections.abc.Iterator[tuple[pathlib.Path, list[str], list[str]]]:
+        if self.is_relative_to(env.trash) and on_error is not None:
+            on_error(OSError(errno.EIO, "drive down", str(self)))
+        return walk(self, on_error=on_error)
+
+    monkeypatch.setattr(pathlib.Path, "walk", fail_in_the_trash)
+    with pytest.raises(OSError, match="drive down"):
+        env.run(frequent=False)
+    assert env.state.deleted_missing == []
