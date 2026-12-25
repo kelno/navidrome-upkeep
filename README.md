@@ -23,11 +23,11 @@ Navidrome only notices a moved file when it rescans. The script rescans only the
 
 **Keeping**: the track moves from `<discovery_path>/Weekly-Exploration/x.flac` to `<keep_path>/Weekly-Exploration/x.flac`. A track starred by mistake moves all the same. Navidrome recognises a moved track by its tags: a kept track retagged before the rescan is seen as a new track, and the old one stays in Settings > Missing Files.
 
-**Deleting**: the track moves to `<trash_path>/<date>/<its path on the server>`, for example `<trash_path>/2026-11-20/mnt/music/Artist/Album/x.flac`, and leaves the playlist. Navidrome then shows it as missing, keeping its stars and play counts. To bring it back, move it back to its old path: the next scan finds it with its history. After `trash_days`, the day's folder is deleted, and only then are its tracks removed from Navidrome's missing files. This needs Navidrome to keep missing files, which is its default (`Scanner.PurgeMissing = "never"`): with `always`, every scan would forget them at once. Album folders left empty stay where they are.
+**Deleting**: the track moves to `<trash_path>/<date>/<its path on the server>`, for example `<trash_path>/2026-11-20/mnt/music/Artist/Album/x.flac`, and leaves the playlist. A track that is both starred and to delete is deleted. Navidrome then shows it as missing, keeping its stars and play counts. To bring it back, move it back to its old path: the next scan finds it with its history. After `trash_days`, the day's folder is deleted, and only then are its tracks removed from Navidrome's missing files. This needs Navidrome to keep missing files, which is its default (`Scanner.PurgeMissing = "never"`): with `always`, every scan would forget them at once. Album folders left empty stay where they are.
 
-**Taking in downloads**: every file under `import_path` moves to the folder of the same name in `keep_path`, for example from `<downloads>/Soulseek/Album/x.flac` to `<keep_path>/Soulseek/Album/x.flac`. Every file there must be finished, which holds for slskd, whose downloads in progress live elsewhere. A file never overwrites another: it becomes `x (2).flac`, unless one of the same size has its name, which counts as the same file.
+**Taking in downloads**: every file under `import_path` moves to the folder of the same name in `keep_path`, for example from `<downloads>/Requested/Album/x.flac` to `<keep_path>/Requested/Album/x.flac`. Every file there must be finished, which holds for slskd, whose downloads in progress live elsewhere. slskd names a download's folder after the other person's, so give the import folder a name nobody's music folder has. A file never overwrites another: it becomes `x (2).flac`, unless the file that has its name is the same, byte for byte.
 
-**Another user's requests**: the user in the `requests` table owns two playlists. Tracks of `remove_playlist` are deleted as above. Tracks of `restore_playlist` move from the trash back to their old path, the last copy trashed if there are several, and leave the playlist. One that can't come back leaves it too, and the log says why: it's no longer in the trash, or another file has taken its place. The account needs no admin rights, only access to the library, and no access to the files.
+**Another user's requests**: the user in the `requests` table owns two playlists. Tracks of `remove_playlist` are deleted as above. Tracks of `restore_playlist` move from the trash back to their old path, the last copy trashed if there are several, and leave the playlist. A track of the discovery library goes to `keep_path` instead, since the weekly run empties that library. A track in both playlists stays where it is. When a track was fetched again after its removal, Navidrome gives its id to the new file: the script records the id of each track it trashes, in the day folder's `.tracks.json`, so that the id still brings the old file back, beside the new one. One that can't come back leaves it too, and the log says why: it's no longer in the trash, or another file has taken its place. The account needs no admin rights, only access to the library, and no access to the files.
 
 ## Settings
 
@@ -60,7 +60,7 @@ trash_days = 30
 delete_playlist = "delete"
 trash_path = "/mnt/music-trash"
 # Taking in downloads (optional): a folder of slskd's downloads, outside every Navidrome library
-import_path = "/srv/slskd/downloads/Soulseek"
+import_path = "/srv/slskd/downloads/Requested"
 # Another Navidrome user's requests (optional): its name, and its playlists of tracks to trash and to put back
 [requests]
 user = "assistant"

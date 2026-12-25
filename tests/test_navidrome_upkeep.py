@@ -227,7 +227,7 @@ def test_keeps_a_starred_track_across_drives_that_refuse_modes_and_times(env: En
     env.state.starred = ["Weekly/a.flac"]
     env.run(frequent=True)
     assert (env.keep / "Weekly/a.flac").read_bytes() == b"a" * 100
-    assert not (env.keep / "Weekly/.a.flac.part").exists()
+    assert [file.name for file in (env.keep / "Weekly").iterdir()] == ["a.flac"]
     assert not (env.discovery / "Weekly/a.flac").exists()
 
 
@@ -277,7 +277,7 @@ def test_delete_playlist(env: Env) -> None:
     (env.main / "Artist/Album/x.flac").write_bytes(b"x" * 10)
     env.state.entries = [
         {"id": "e1", "mediaFileId": "f1", "libraryId": 1, "path": "Artist/Album/x.flac"},
-        {"id": "e2", "mediaFileId": "f2", "libraryId": 1, "path": "Artist/Album/gone.flac"},
+        {"id": "e2", "mediaFileId": "f2", "libraryId": 1, "path": "Artist/Album/gone.flac", "missing": True},
         {"id": "e3", "mediaFileId": "f3", "libraryId": 7, "path": "z.flac"},
     ]
     env.run(frequent=True)
@@ -431,10 +431,139 @@ def test_requests_need_the_trash(asked: Env) -> None:
         asked.settings()
 
 
+def entry(path: str, *, library: int = 1, song: str = "S") -> dict[str, object]:
+    """An entry of a request playlist, alone in it."""
+    return {"id": "1", "mediaFileId": song, "libraryId": library, "path": path}
+
+
+def fail_to_move(source: pathlib.Path, target: pathlib.Path) -> None:
+    raise OSError(errno.EIO, "drive down", str(source), str(target))
+
+
+def test_an_undo_holds_when_its_removal_could_not_be_done(asked: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = asked
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests = {REMOVE_ID: [entry("x.flac")], RESTORE_ID: [entry("x.flac")]}
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, "move_file", fail_to_move)
+        env.run(frequent=True)
+    env.run(frequent=True)
+    assert (env.main / "x.flac").exists()
+    assert env.state.requests == {REMOVE_ID: [], RESTORE_ID: []}
+
+
+def test_an_undo_holds_over_the_owners_delete_playlist_and_todays_trash(asked: Env) -> None:
+    env = asked
+    (env.main / "x.flac").write_bytes(b"new")
+    earlier = trashed(env, env.main / "x.flac", 0)
+    env.state.entries = [entry("x.flac")]
+    env.state.requests[RESTORE_ID] = [entry("x.flac")]
+    env.run(frequent=True)
+    assert (env.main / "x.flac").read_bytes() == b"new"
+    assert earlier.exists()
+    assert env.state.entries == []
+    assert env.state.requests[RESTORE_ID] == []
+
+
+@pytest.mark.parametrize("frequent", [True, False])
+def test_a_discovery_track_comes_back_in_the_keep_folder(asked: Env, *, frequent: bool) -> None:
+    env = asked
+    trashed(env, env.discovery / "Weekly/z.flac", 3)
+    env.state.requests[RESTORE_ID] = [entry("Weekly/z.flac", library=2)]
+    env.run(frequent=frequent)
+    assert (env.keep / "Weekly/z.flac").read_text() == "3"
+    # In one scan with the library it left, so that Navidrome knows it as the same track
+    assert {"2:Weekly", "1:_to-sort/Weekly"} <= set(env.state.scans[0])
+
+
+def test_the_weekly_run_keeps_the_missing_entries_of_trashed_tracks(asked: Env) -> None:
+    env = asked
+    trashed(env, env.discovery / "Weekly/z.flac", 3)
+    env.state.missing = [{"id": "Z", "libraryId": 2, "path": "Weekly/z.flac"}, {"id": "Y", "libraryId": 2, "path": "Weekly/y.flac"}]
+    env.run(frequent=False)
+    assert env.state.deleted_missing == ["Y"]
+
+
+def test_a_track_trashed_again_keeps_its_missing_entry(asked: Env) -> None:
+    env = asked
+    old = trashed(env, env.main / "x.flac", 31)
+    recent = trashed(env, env.main / "x.flac", 3)
+    env.state.missing = [{"id": "X", "libraryId": 1, "path": "x.flac"}]
+    env.run(frequent=True)
+    assert not old.exists()
+    assert recent.exists()
+    assert env.state.deleted_missing == []
+
+
+def test_old_trash_waits_for_a_restore_that_failed(asked: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = asked
+    file = trashed(env, env.main / "x.flac", 31)
+    env.state.requests[RESTORE_ID] = [entry("x.flac")]
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, "move_file", fail_to_move)
+        env.run(frequent=True)
+    assert file.exists()
+    env.run(frequent=True)
+    assert (env.main / "x.flac").read_text() == "31"
+    assert not file.exists()
+
+
+def test_a_track_comes_back_though_its_id_went_to_a_better_copy(asked: Env) -> None:
+    env = asked
+    (env.main / "x.mp3").write_bytes(b"mp3")
+    env.state.requests[REMOVE_ID] = [entry("x.mp3")]
+    env.run(frequent=True)
+    # Navidrome gave the trashed track's id to the copy fetched since
+    (env.keep / "x.flac").write_bytes(b"flac")
+    env.state.requests[RESTORE_ID] = [entry("_to-sort/x.flac")]
+    env.run(frequent=True)
+    assert (env.main / "x.mp3").read_bytes() == b"mp3"
+    assert (env.keep / "x.flac").read_bytes() == b"flac"
+    assert env.state.requests[RESTORE_ID] == []
+
+
+def test_undoing_the_removal_of_the_better_copy_leaves_the_first_one_in_the_trash(asked: Env) -> None:
+    env = asked
+    (env.main / "x.mp3").write_bytes(b"mp3")
+    env.state.requests[REMOVE_ID] = [entry("x.mp3")]
+    env.run(frequent=True)
+    (env.keep / "x.flac").write_bytes(b"flac")
+    env.state.requests = {REMOVE_ID: [entry("_to-sort/x.flac")], RESTORE_ID: [entry("_to-sort/x.flac")]}
+    env.run(frequent=True)
+    assert (env.keep / "x.flac").exists()
+    assert not (env.main / "x.mp3").exists()
+    # Then removed for good and asked back: the copy trashed last comes back
+    env.state.requests[REMOVE_ID] = [entry("_to-sort/x.flac")]
+    env.run(frequent=True)
+    env.state.requests[RESTORE_ID] = [entry("_to-sort/x.flac")]
+    env.run(frequent=True)
+    assert (env.keep / "x.flac").exists()
+    assert not (env.main / "x.mp3").exists()
+
+
+def test_a_track_both_starred_and_asked_to_go_is_trashed(asked: Env) -> None:
+    env = asked
+    env.state.starred = ["Weekly/a.flac"]
+    env.state.requests[REMOVE_ID] = [entry("Weekly/a.flac", library=2)]
+    env.run(frequent=True)
+    assert not (env.discovery / "Weekly/a.flac").exists()
+    assert not (env.keep / "Weekly/a.flac").exists()
+
+
+def test_a_track_moved_since_the_last_scan_stays_asked_for(asked: Env) -> None:
+    env = asked
+    env.state.requests[REMOVE_ID] = [entry("moved.flac")]
+    env.run(frequent=True)
+    assert env.state.requests[REMOVE_ID]
+    env.state.requests[REMOVE_ID] = [{**entry("moved.flac"), "missing": True}]
+    env.run(frequent=True)
+    assert env.state.requests[REMOVE_ID] == []
+
+
 @pytest.fixture
 def downloads(env: Env) -> pathlib.Path:
     """The import folder, turned on in the settings, with one finished album."""
-    folder = env.root / "downloads/Soulseek"
+    folder = env.root / "downloads/Requested"
     (folder / "Album").mkdir(parents=True)
     (folder / "Album/1.flac").write_bytes(b"one")
     env.settings_file.write_text(env.settings_file.read_text() + f'import_path = "{folder}"\n')
@@ -444,14 +573,14 @@ def downloads(env: Env) -> pathlib.Path:
 def test_downloads_go_to_the_keep_folder(env: Env, downloads: pathlib.Path) -> None:
     (env.root / "downloads/by-hand.flac").write_bytes(b"other")
     env.run(frequent=True)
-    assert (env.keep / "Soulseek/Album/1.flac").read_bytes() == b"one"
+    assert (env.keep / "Requested/Album/1.flac").read_bytes() == b"one"
     assert not (downloads / "Album/1.flac").exists()
     assert (env.root / "downloads/by-hand.flac").exists()
     assert env.state.scans == [["1:_to-sort"]]
 
 
 def test_a_download_never_overwrites_another_file(env: Env, downloads: pathlib.Path) -> None:
-    landed = env.keep / "Soulseek/Album"
+    landed = env.keep / "Requested/Album"
     landed.mkdir(parents=True)
     (landed / "1.flac").write_bytes(b"different")
     (landed / "2.flac").write_bytes(b"two")
@@ -484,3 +613,53 @@ def test_an_import_folder_inside_a_library_is_refused(env: Env, downloads: pathl
     env.settings_file.write_text(env.settings_file.read_text().replace(f'"{downloads}"', f'"{env.main / "in"}"'))
     with pytest.raises(RuntimeError, match="must be outside every Navidrome library"):
         env.run(frequent=True)
+
+
+def test_a_download_of_the_same_size_is_not_taken_for_the_same_file(env: Env, downloads: pathlib.Path) -> None:
+    landed = env.keep / "Requested/Album"
+    landed.mkdir(parents=True)
+    (landed / "1.flac").write_bytes(b"two")
+    env.run(frequent=True)
+    assert (landed / "1 (2).flac").read_bytes() == b"one"
+    assert not (downloads / "Album/1.flac").exists()
+
+
+def test_a_copy_cut_short_leaves_the_download_and_the_rest_goes_on(
+    asked: Env, downloads: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = asked
+    # The requests table must come last in the file
+    lines = env.settings_file.read_text().splitlines(keepends=True)
+    env.settings_file.write_text("".join([lines[-1], *lines[:-1]]))
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests[REMOVE_ID] = [entry("x.flac")]
+    rename = pathlib.Path.rename
+
+    def rename_across_drives(self: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+        if self.is_relative_to(downloads):
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+        return rename(self, target)
+
+    def copy_nothing(_source: pathlib.Path, target: pathlib.Path) -> None:
+        target.write_bytes(b"")
+
+    monkeypatch.setattr(pathlib.Path, "rename", rename_across_drives)
+    monkeypatch.setattr(shutil, "copyfile", copy_nothing)
+    env.run(frequent=False)
+    assert (downloads / "Album/1.flac").read_bytes() == b"one"
+    assert not (env.keep / "Requested/Album/1.flac").exists()
+    assert not (env.main / "x.flac").exists()
+    # The weekly run got to its end
+    assert list(env.discovery.iterdir()) == []
+
+
+def test_a_download_with_the_longest_name_lands_across_drives(env: Env, downloads: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "é" * 125 + ".flac"
+    (downloads / name).write_bytes(b"long")
+
+    def rename_across_drives(self: pathlib.Path, target: pathlib.Path) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+    monkeypatch.setattr(pathlib.Path, "rename", rename_across_drives)
+    env.run(frequent=True)
+    assert (env.keep / "Requested" / name).read_bytes() == b"long"
