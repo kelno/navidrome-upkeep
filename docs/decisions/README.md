@@ -7,3 +7,5 @@ Why this repository is the way it is: one record per topic, each saying what hol
 - [D-03](D-03.md) Deleting through a playlist, and the trash
 - [D-04](D-04.md) Rescans and Navidrome's missing files
 - [D-05](D-05.md) The two modes, and moving files safely
+- [D-06](D-06.md) Taking in downloads
+- [D-07](D-07.md) Another user's requests: tracks to trash and to put back

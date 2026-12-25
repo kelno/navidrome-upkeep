@@ -6,7 +6,9 @@ A companion script for [Explo](https://github.com/LumePart/Explo) and [Navidrome
 
 - **keeps what you star**: every few minutes, it moves the discovery tracks you starred to a folder of your main library (a "to sort" folder, say): the star is only the signal;
 - **empties the discovery library** before each weekly run, once the starred tracks are safe;
-- **deletes from any player** (optional): add a track to a playlist of yours, such as `delete`, and within minutes it moves to a dated trash folder outside your libraries, where it stays 30 days (or what you set) before it's deleted for good.
+- **deletes from any player** (optional): add a track to a playlist of yours, such as `delete`, and within minutes it moves to a dated trash folder outside your libraries, where it stays 30 days (or what you set) before it's deleted for good;
+- **takes in finished downloads** (optional): it moves what [slskd](https://github.com/slskd/slskd) downloads into a folder of your choice to your "to sort" folder;
+- **answers another user's requests** (optional): a second Navidrome account, such as an AI assistant's, asks through two playlists of its own for tracks to go to the trash or to come back from it.
 
 Written against Navidrome 0.64, with the discovery folder added as a second library. Standard library only: Python 3.13 or later, on Linux (it uses `fcntl` and `systemctl`).
 
@@ -23,9 +25,13 @@ Navidrome only notices a moved file when it rescans. The script rescans only the
 
 **Deleting**: the track moves to `<trash_path>/<date>/<its path on the server>`, for example `<trash_path>/2026-11-20/mnt/music/Artist/Album/x.flac`, and leaves the playlist. Navidrome then shows it as missing, keeping its stars and play counts. To bring it back, move it back to its old path: the next scan finds it with its history. After `trash_days`, the day's folder is deleted, and only then are its tracks removed from Navidrome's missing files. This needs Navidrome to keep missing files, which is its default (`Scanner.PurgeMissing = "never"`): with `always`, every scan would forget them at once. Album folders left empty stay where they are.
 
+**Taking in downloads**: every file under `import_path` moves to the folder of the same name in `keep_path`, for example from `<downloads>/Soulseek/Album/x.flac` to `<keep_path>/Soulseek/Album/x.flac`. Every file there must be finished, which holds for slskd, whose downloads in progress live elsewhere. A file never overwrites another: it becomes `x (2).flac`, unless one of the same size has its name, which counts as the same file.
+
+**Another user's requests**: the user in the `requests` table owns two playlists. Tracks of `remove_playlist` are deleted as above. Tracks of `restore_playlist` move from the trash back to their old path, the last copy trashed if there are several, and leave the playlist. One that can't come back leaves it too, and the log says why: it's no longer in the trash, or another file has taken its place. The account needs no admin rights, only access to the library, and no access to the files.
+
 ## Settings
 
-A TOML file. Every key is required, except `delete_playlist` and `trash_path`, which go together.
+A TOML file. Every key is required, except `delete_playlist` and `trash_path`, which go together, the `requests` table, which needs them, and `import_path`.
 
 ```toml
 # Navidrome's address
@@ -53,6 +59,13 @@ trash_days = 30
 # on the same drive as the main library, so that a move is a rename
 delete_playlist = "delete"
 trash_path = "/mnt/music-trash"
+# Taking in downloads (optional): a folder of slskd's downloads, outside every Navidrome library
+import_path = "/srv/slskd/downloads/Soulseek"
+# Another Navidrome user's requests (optional): its name, and its playlists of tracks to trash and to put back
+[requests]
+user = "assistant"
+remove_playlist = "Assistant: remove"
+restore_playlist = "Assistant: restore"
 ```
 
 Every library other than the main one must be at the same path for the script and for Navidrome.

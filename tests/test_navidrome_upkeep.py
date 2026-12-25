@@ -7,9 +7,11 @@ import errno
 import fcntl
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import threading
+import time
 import urllib.parse
 
 import pytest
@@ -19,6 +21,10 @@ import navidrome_upkeep
 USERNAME = "user"
 MAIN_NAVIDROME_PATH = "/music"
 PLAYLIST_ID = "P1"
+# The other user's playlists of requests
+ASSISTANT = "assistant"
+REMOVE_ID = "P2"
+RESTORE_ID = "P3"
 
 
 @dataclasses.dataclass
@@ -28,7 +34,9 @@ class FakeState:
     discovery_path: str
     starred: list[str] = dataclasses.field(default_factory=list)
     scanning: bool = False
+    # The user's delete playlist, and the other user's playlists, by id
     entries: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    requests: dict[str, list[dict[str, object]]] = dataclasses.field(default_factory=lambda: {REMOVE_ID: [], RESTORE_ID: []})
     missing: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # Recorded calls
     scans: list[list[str]] = dataclasses.field(default_factory=list)
@@ -62,6 +70,8 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
             if url.path == f"/api/playlist/{PLAYLIST_ID}/tracks":
                 state.unlisted += ids
                 state.entries = [entry for entry in state.entries if entry["id"] not in ids]
+            elif (playlist_id := url.path.removeprefix("/api/playlist/").removesuffix("/tracks")) in state.requests:
+                state.requests[playlist_id] = [entry for entry in state.requests[playlist_id] if entry["id"] not in ids]
             else:
                 # Without ids, the real Navidrome would remove every missing track
                 assert url.path == "/api/missing", url.path
@@ -82,7 +92,11 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
                 "/api/playlist": [
                     {"id": "P0", "name": "delete", "ownerName": "someone else"},
                     {"id": PLAYLIST_ID, "name": "delete", "ownerName": USERNAME},
+                    {"id": REMOVE_ID, "name": "removes", "ownerName": ASSISTANT},
+                    {"id": RESTORE_ID, "name": "restores", "ownerName": ASSISTANT},
+                    {"id": "P4", "name": "restores", "ownerName": "someone else"},
                 ],
+                **{f"/api/playlist/{playlist_id}/tracks": entries for playlist_id, entries in state.requests.items()},
                 f"/api/playlist/{PLAYLIST_ID}/tracks": state.entries,
                 "/rest/getScanStatus": {"subsonic-response": {"status": "ok", "scanStatus": {"scanning": state.scanning}}},
                 "/rest/startScan": {"subsonic-response": {"status": "ok"}},
@@ -320,3 +334,153 @@ def test_without_a_delete_playlist_nothing_is_trashed(env: Env) -> None:
     env.run(frequent=True)
     assert (env.main / "Artist/x.flac").exists()
     assert not env.state.unlisted
+
+
+@pytest.fixture
+def asked(env: Env) -> Env:
+    """The setup with the other user's request playlists turned on."""
+    env.settings_file.write_text(
+        env.settings_file.read_text() + f'[requests]\nuser = "{ASSISTANT}"\nremove_playlist = "removes"\nrestore_playlist = "restores"\n'
+    )
+    return env
+
+
+def trashed(env: Env, track: pathlib.Path, days_ago: int) -> pathlib.Path:
+    """Put a file in the trash, as if the track had been trashed that long ago. It holds the number of days."""
+    day = navidrome_upkeep.today() - datetime.timedelta(days=days_ago)
+    file = env.trash / day.isoformat() / track.resolve().relative_to("/")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(str(days_ago))
+    return file
+
+
+def test_another_user_asks_for_tracks_to_go_and_come_back(asked: Env) -> None:
+    env = asked
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests[REMOVE_ID] = [{"id": "1", "libraryId": 1, "path": "x.flac"}]
+    env.run(frequent=True)
+    assert not (env.main / "x.flac").exists()
+    assert env.state.requests[REMOVE_ID] == []
+
+    env.state.requests[RESTORE_ID] = [{"id": "1", "libraryId": 1, "path": "x.flac"}]
+    env.run(frequent=True)
+    assert (env.main / "x.flac").read_bytes() == b"x"
+    assert env.state.requests[RESTORE_ID] == []
+    assert env.state.scans == [["1:."], ["1:."]]
+
+
+def test_a_track_comes_back_as_last_trashed_even_past_its_delay(asked: Env) -> None:
+    env = asked
+    recent = trashed(env, env.main / "Artist/x.flac", 3)
+    old = trashed(env, env.main / "Artist/x.flac", 20)
+    trashed(env, env.main / "Artist/late.flac", 31)
+    env.state.requests[RESTORE_ID] = [
+        {"id": "1", "libraryId": 1, "path": "Artist/x.flac"},
+        {"id": "2", "libraryId": 1, "path": "Artist/late.flac"},
+    ]
+    env.run(frequent=True)
+    assert (env.main / "Artist/x.flac").read_text() == "3"
+    assert (env.main / "Artist/late.flac").read_text() == "31"
+    assert not recent.exists()
+    assert old.exists()
+
+
+def test_tracks_that_cannot_come_back_leave_the_playlist_with_a_reason(asked: Env, caplog: pytest.LogCaptureFixture) -> None:
+    env = asked
+    (env.main / "taken.flac").write_bytes(b"new")
+    kept = trashed(env, env.main / "taken.flac", 1)
+    env.state.requests[RESTORE_ID] = [
+        {"id": "1", "libraryId": 1, "path": "taken.flac"},
+        {"id": "2", "libraryId": 1, "path": "gone.flac"},
+    ]
+    env.run(frequent=True)
+    assert (env.main / "taken.flac").read_bytes() == b"new"
+    assert kept.exists()
+    assert env.state.requests[RESTORE_ID] == []
+    assert "a file is at its old path" in caplog.text
+    assert "no longer in the trash" in caplog.text
+
+
+def test_a_restore_whose_move_fails_waits_for_the_next_run(asked: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = asked
+    trashed(env, env.main / "x.flac", 1)
+    env.state.requests[RESTORE_ID] = [{"id": "1", "libraryId": 1, "path": "x.flac"}]
+
+    def fail(source: pathlib.Path, target: pathlib.Path) -> None:
+        raise OSError(errno.EIO, "drive down", str(source), str(target))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, "move_file", fail)
+        env.run(frequent=True)
+    assert env.state.requests[RESTORE_ID]
+    env.run(frequent=True)
+    assert (env.main / "x.flac").exists()
+
+
+def test_request_playlists_count_only_when_set(env: Env) -> None:
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.requests[REMOVE_ID] = [{"id": "1", "libraryId": 1, "path": "x.flac"}]
+    env.run(frequent=True)
+    assert (env.main / "x.flac").exists()
+
+
+def test_requests_need_the_trash(asked: Env) -> None:
+    text = asked.settings_file.read_text().replace('delete_playlist = "delete"\n', "").replace(f'trash_path = "{asked.trash}"\n', "")
+    asked.settings_file.write_text(text)
+    with pytest.raises(ValueError, match="needs delete_playlist"):
+        asked.settings()
+
+
+@pytest.fixture
+def downloads(env: Env) -> pathlib.Path:
+    """The import folder, turned on in the settings, with one finished album."""
+    folder = env.root / "downloads/Soulseek"
+    (folder / "Album").mkdir(parents=True)
+    (folder / "Album/1.flac").write_bytes(b"one")
+    env.settings_file.write_text(env.settings_file.read_text() + f'import_path = "{folder}"\n')
+    return folder
+
+
+def test_downloads_go_to_the_keep_folder(env: Env, downloads: pathlib.Path) -> None:
+    (env.root / "downloads/by-hand.flac").write_bytes(b"other")
+    env.run(frequent=True)
+    assert (env.keep / "Soulseek/Album/1.flac").read_bytes() == b"one"
+    assert not (downloads / "Album/1.flac").exists()
+    assert (env.root / "downloads/by-hand.flac").exists()
+    assert env.state.scans == [["1:_to-sort"]]
+
+
+def test_a_download_never_overwrites_another_file(env: Env, downloads: pathlib.Path) -> None:
+    landed = env.keep / "Soulseek/Album"
+    landed.mkdir(parents=True)
+    (landed / "1.flac").write_bytes(b"different")
+    (landed / "2.flac").write_bytes(b"two")
+    (downloads / "Album/2.flac").write_bytes(b"two")
+    env.run(frequent=True)
+    assert (landed / "1.flac").read_bytes() == b"different"
+    assert (landed / "1 (2).flac").read_bytes() == b"one"
+    assert sorted(file.name for file in landed.iterdir()) == ["1 (2).flac", "1.flac", "2.flac"]
+    assert not list(downloads.rglob("*.flac"))
+
+
+def test_empty_download_folders_go_once_old(env: Env, downloads: pathlib.Path) -> None:
+    env.run(frequent=True)
+    # Just emptied: slskd may be about to move a file in
+    assert (downloads / "Album").exists()
+    old = time.time() - 3600
+    os.utime(downloads / "Album", (old, old))
+    env.run(frequent=True)
+    assert not (downloads / "Album").exists()
+    assert downloads.exists()
+
+
+def test_no_download_yet_is_no_error(env: Env, downloads: pathlib.Path) -> None:
+    shutil.rmtree(downloads)
+    env.run(frequent=True)
+    assert not env.state.scans
+
+
+def test_an_import_folder_inside_a_library_is_refused(env: Env, downloads: pathlib.Path) -> None:
+    env.settings_file.write_text(env.settings_file.read_text().replace(f'"{downloads}"', f'"{env.main / "in"}"'))
+    with pytest.raises(RuntimeError, match="must be outside every Navidrome library"):
+        env.run(frequent=True)

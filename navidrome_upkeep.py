@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upkeep of a Navidrome library fed by Explo: keep the starred discovery tracks, trash the tracks of a delete playlist.
+"""Upkeep of a Navidrome library fed by Explo: keep starred tracks, take in downloads, trash tracks and put them back.
 
 Explo (https://github.com/LumePart/Explo) downloads a weekly discovery playlist into a Navidrome library of its own, and
 never deletes anything. This script, run with its TOML settings file as argument (see `Settings`), does the rest:
@@ -7,14 +7,17 @@ never deletes anything. This script, run with its TOML settings file as argument
 1. Log in to Navidrome as the user in the login file (Explo's own env file), whose stars and playlists count.
 2. Move every starred track of the discovery library to the keep folder, inside the main library, keeping its
    subfolders.
-3. If a delete playlist is set: move every track of that playlist of the user, whatever its library, to today's trash
+3. If an import folder is set: move every file downloaded there to the keep folder (D-06).
+4. If a delete playlist is set: move every track of that playlist of the user, whatever its library, to today's trash
    folder, at its path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), then take it out of the playlist.
-4. Weekly only: once every move worked, delete everything left in the discovery folder. Any failure stops the script
+   If another user's request playlists are set: do the same for their remove playlist, and move each trashed track of
+   their restore playlist back to its old path (D-07).
+5. Weekly only: once every move worked, delete everything left in the discovery folder. Any failure stops the script
    before it deletes anything.
-5. Rescan only the folders that changed, so a large main library isn't walked. A track moved between libraries within
+6. Rescan only the folders that changed, so a large main library isn't walked. A track moved between libraries within
    one scan stays the same track for Navidrome.
-6. Weekly only: remove the deleted tracks from Navidrome's missing files.
-7. Delete the trash folders older than the trash delay, removing their tracks from Navidrome's missing files only then:
+7. Weekly only: remove the deleted tracks from Navidrome's missing files.
+8. Delete the trash folders older than the trash delay, removing their tracks from Navidrome's missing files only then:
    until that point, a track moved back to its old path gets its stars and play counts back. This relies on Navidrome
    keeping missing files (`Scanner.PurgeMissing = "never"`, its default) (D-04).
 
@@ -61,12 +64,31 @@ SYSTEMCTL = "/usr/bin/systemctl"
 # States of the weekly service in which `--frequent` runs
 IDLE_SERVICE_STATES = ("inactive", "failed")
 
+# How long an empty folder stays in the import folder: slskd makes a download's folder just before moving the file into it
+EMPTY_FOLDER_MINUTES = 10
+
 type Json = dict[str, object]
 
 
 @dataclasses.dataclass(frozen=True)
+class RequestPlaylists:
+    """Playlists through which another Navidrome user, such as an assistant's account, asks for tracks to go or come back."""
+
+    # The user's name in Navidrome
+    user: str
+    # Tracks to trash
+    remove_playlist: str
+    # Trashed tracks to put back
+    restore_playlist: str
+
+
+@dataclasses.dataclass(frozen=True)
 class Settings:
-    """The TOML settings file. Every key is required except `delete_playlist` and `trash_path`, set together or not."""
+    """The TOML settings file.
+
+    Every key is required except `delete_playlist` and `trash_path`, set together or not, the `requests` table, which needs
+    them, and `import_path`.
+    """
 
     # Navidrome's address, as reached from where the script runs
     navidrome_url: str
@@ -92,6 +114,10 @@ class Settings:
     # The user's playlist whose tracks are trashed, and the trash folder, outside every library
     delete_playlist: str | None
     trash_path: pathlib.Path | None
+    # Another user's playlists of tracks to trash and to put back
+    requests: RequestPlaylists | None
+    # Folder whose finished downloads go to the folder of the same name in the keep folder
+    import_path: pathlib.Path | None
 
     @classmethod
     def load(cls, path: pathlib.Path) -> typing.Self:
@@ -105,7 +131,7 @@ class Settings:
 
         Raises:
             KeyError: A required key is missing.
-            ValueError: Only one of `delete_playlist` and `trash_path` is set.
+            ValueError: Only one of `delete_playlist` and `trash_path` is set, or `requests` is set without them.
         """
         data = tomllib.loads(path.read_text())
         trash_path = data.get("trash_path")
@@ -113,6 +139,11 @@ class Settings:
         if (trash_path is None) != (delete_playlist is None):
             msg = f"{path}: set both delete_playlist and trash_path, or neither"
             raise ValueError(msg)
+        requests = data.get("requests")
+        if requests is not None and trash_path is None:
+            msg = f"{path}: requests needs delete_playlist and trash_path"
+            raise ValueError(msg)
+        import_path = data.get("import_path")
         return cls(
             navidrome_url=data["navidrome_url"],
             login_file=pathlib.Path(data["login_file"]),
@@ -127,6 +158,12 @@ class Settings:
             trash_days=data["trash_days"],
             delete_playlist=delete_playlist,
             trash_path=pathlib.Path(trash_path) if trash_path is not None else None,
+            requests=RequestPlaylists(
+                user=requests["user"], remove_playlist=requests["remove_playlist"], restore_playlist=requests["restore_playlist"]
+            )
+            if requests is not None
+            else None,
+            import_path=pathlib.Path(import_path) if import_path is not None else None,
         )
 
 
@@ -392,16 +429,109 @@ def keep_starred(navidrome: Navidrome, discovery_id: int, settings: Settings, sc
         logger.info("Kept %s", target)
 
 
-def trash_listed(
-    navidrome: Navidrome, playlist_name: str, folders: dict[int, pathlib.Path], trash: pathlib.Path, pending_scan: pathlib.Path
-) -> None:
-    """Move each track of the user's delete playlist to today's trash folder, then take them out of the playlist.
+def free_name(target: pathlib.Path) -> pathlib.Path:
+    """Return the target, or its first free variant (`x (2).flac`) if a file has that name.
 
-    A track that can't be moved stays in the playlist, for the next run.
+    Args:
+        target: The wanted path.
+
+    Returns:
+        A path no file has.
+    """
+    candidate = target
+    number = 1
+    while candidate.exists():
+        number += 1
+        candidate = target.with_name(f"{target.stem} ({number}){target.suffix}")
+    return candidate
+
+
+def import_downloads(import_path: pathlib.Path, keep_path: pathlib.Path, scan_target: str, pending_scan: pathlib.Path) -> None:
+    """Move every file of the import folder to the folder of the same name in the keep folder, keeping its subfolders.
+
+    Every file there counts as finished: slskd downloads elsewhere, and moves a file in with a rename once it's whole (D-06).
+
+    Args:
+        import_path: The import folder.
+        keep_path: The keep folder.
+        scan_target: The keep folder to rescan, as `<library id>:<folder in the library>`.
+        pending_scan: The pending scans file.
+
+    Raises:
+        RuntimeError: A copy came out the wrong size.
+    """
+    # Made by the first download
+    if not import_path.is_dir():
+        return
+    for source in sorted(path for path in import_path.rglob("*") if path.is_file() and not path.is_symlink()):
+        target = keep_path / import_path.name / source.relative_to(import_path)
+        add_pending_scans(pending_scan, [scan_target])
+        try:
+            if target.is_file() and target.stat().st_size == source.stat().st_size:
+                source.unlink()
+                logger.info("Already there, removed the download: %s", target)
+                continue
+            target = free_name(target)
+            move_file(source, target)
+        except OSError:
+            logger.exception("Couldn't take in %s, left for the next run", source)
+            continue
+        logger.info("Took in %s", target)
+    oldest_kept = time.time() - EMPTY_FOLDER_MINUTES * 60
+    # Deepest first
+    for folder in sorted((path for path in import_path.rglob("*") if path.is_dir() and not path.is_symlink()), reverse=True):
+        if folder.stat().st_mtime < oldest_kept and not any(folder.iterdir()):
+            folder.rmdir()
+
+
+def read_playlist(navidrome: Navidrome, name: str, owner: str) -> tuple[str, list[Json]] | None:
+    """Read a user's playlist. An admin sees every user's playlists: only this user's own counts.
 
     Args:
         navidrome: The logged-in API.
-        playlist_name: The name of the user's delete playlist.
+        name: The playlist's name.
+        owner: The user it belongs to.
+
+    Returns:
+        The playlist's id and entries, or None if the user has no such playlist. Each entry has its own id, for its place in
+        the playlist, plus the track's fields.
+    """
+    playlists = typing.cast("list[Json]", navidrome.api("GET", "/api/playlist", query=[("_start", "0"), ("_end", str(PAGE_END))]))
+    own = [playlist for playlist in playlists if playlist.get("name") == name and playlist.get("ownerName") == owner]
+    if not own:
+        return None
+    playlist_id = str(own[0]["id"])
+    tracks = navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=[("_start", "0"), ("_end", str(PAGE_END))])
+    return playlist_id, typing.cast("list[Json]", tracks)
+
+
+def take_out(navidrome: Navidrome, playlist_id: str, entry_ids: list[str]) -> None:
+    """Take entries out of a playlist, all at once: Navidrome renumbers the entries after each removal.
+
+    Args:
+        navidrome: The logged-in API.
+        playlist_id: The playlist.
+        entry_ids: The entries' ids.
+    """
+    if entry_ids:
+        navidrome.api("DELETE", f"/api/playlist/{playlist_id}/tracks", query=[("id", entry_id) for entry_id in entry_ids])
+
+
+def restore_listed(
+    navidrome: Navidrome,
+    playlist: tuple[str, str],
+    folders: dict[int, pathlib.Path],
+    trash: pathlib.Path,
+    pending_scan: pathlib.Path,
+) -> None:
+    """Move each trashed track of a restore playlist back to its old path, then take them out of the playlist.
+
+    A track whose move fails stays in the playlist, for the next run. One that can't come back (no longer in the trash, or
+    another file at its old path) is taken out, and the log says why (D-07).
+
+    Args:
+        navidrome: The logged-in API.
+        playlist: The restore playlist's name and owner.
         folders: Each library's folder, by library id.
         trash: The trash folder.
         pending_scan: The pending scans file.
@@ -409,16 +539,61 @@ def trash_listed(
     Raises:
         RuntimeError: A track's path leads out of its library, or a copy came out the wrong size.
     """
-    playlists = typing.cast("list[Json]", navidrome.api("GET", "/api/playlist", query=[("_start", "0"), ("_end", str(PAGE_END))]))
-    # An admin sees every user's playlists: only the user's own counts
-    own = [playlist for playlist in playlists if playlist.get("name") == playlist_name and playlist.get("ownerName") == navidrome.username]
-    if not own:
+    found = read_playlist(navidrome, *playlist)
+    if found is None:
         return
-    playlist_id = str(own[0]["id"])
-    # Each entry has its own id, for its place in the playlist, plus the track's fields
-    entries = typing.cast(
-        "list[Json]", navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=[("_start", "0"), ("_end", str(PAGE_END))])
-    )
+    playlist_id, entries = found
+    # The latest first: a track trashed twice comes back as it last was
+    days = sorted((day for day in trash.iterdir() if day.is_dir()), reverse=True) if entries and trash.is_dir() else []
+    done: list[str] = []
+    for entry in entries:
+        library = folders.get(typing.cast("int", entry.get("libraryId")))
+        if library is None:
+            logger.warning("Track of an unknown library, left in the playlist: %s", entry.get("path"))
+            continue
+        target = inside(library / typing.cast("str", entry["path"]), library)
+        source = next((path for day in days if (path := day / target.relative_to("/")).is_file()), None)
+        if target.exists():
+            logger.warning("Not restored, a file is at its old path: %s", target)
+        elif source is None:
+            logger.warning("Not restored, no longer in the trash: %s", target)
+        else:
+            add_pending_scans(pending_scan, [f"{entry['libraryId']}:{target.parent.relative_to(library.resolve()).as_posix()}"])
+            try:
+                move_file(source, target)
+            except OSError:
+                logger.exception("Couldn't restore %s, left in the playlist", target)
+                continue
+            logger.info("Restored %s", target)
+        done.append(str(entry["id"]))
+    take_out(navidrome, playlist_id, done)
+
+
+def trash_listed(
+    navidrome: Navidrome,
+    playlist: tuple[str, str],
+    folders: dict[int, pathlib.Path],
+    trash: pathlib.Path,
+    pending_scan: pathlib.Path,
+) -> None:
+    """Move each track of a delete playlist to today's trash folder, then take them out of the playlist.
+
+    A track that can't be moved stays in the playlist, for the next run.
+
+    Args:
+        navidrome: The logged-in API.
+        playlist: The delete playlist's name and owner.
+        folders: Each library's folder, by library id.
+        trash: The trash folder.
+        pending_scan: The pending scans file.
+
+    Raises:
+        RuntimeError: A track's path leads out of its library, or a copy came out the wrong size.
+    """
+    found = read_playlist(navidrome, *playlist)
+    if found is None:
+        return
+    playlist_id, entries = found
     day_folder = trash / today().isoformat()
     done: list[str] = []
     for entry in entries:
@@ -443,9 +618,7 @@ def trash_listed(
             continue
         logger.info("Trashed %s", source)
         done.append(str(entry["id"]))
-    # All at once: Navidrome renumbers the entries after each removal
-    if done:
-        navidrome.api("DELETE", f"/api/playlist/{playlist_id}/tracks", query=[("id", entry_id) for entry_id in done])
+    take_out(navidrome, playlist_id, done)
 
 
 def empty_folder(folder: pathlib.Path) -> None:
@@ -650,8 +823,8 @@ def check_folders(settings: Settings, folders: dict[int, pathlib.Path]) -> None:
         folders: Each library's folder, by library id.
 
     Raises:
-        RuntimeError: The discovery folder is missing, the keep folder is outside the main library, or the trash is
-            inside a library.
+        RuntimeError: The discovery folder is missing, the keep folder is outside the main library, or the trash or the
+            import folder is inside a library.
     """
     if not settings.discovery_path.is_dir() or not settings.keep_path.is_relative_to(settings.main_library_path):
         msg = f"{settings.discovery_path} must be a folder, and {settings.keep_path} inside {settings.main_library_path}"
@@ -659,6 +832,10 @@ def check_folders(settings: Settings, folders: dict[int, pathlib.Path]) -> None:
     trash = settings.trash_path
     if trash is not None and any(trash.is_relative_to(folder) or folder.is_relative_to(trash) for folder in folders.values()):
         msg = f"The trash {trash} must be outside every Navidrome library"
+        raise RuntimeError(msg)
+    source = settings.import_path
+    if source is not None and any(source.is_relative_to(folder) or folder.is_relative_to(source) for folder in folders.values()):
+        msg = f"The import folder {source} must be outside every Navidrome library"
         raise RuntimeError(msg)
 
 
@@ -688,10 +865,16 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         discovery_id = library_id(folders, settings.discovery_path)
         main_id = library_id(folders, settings.main_library_path)
 
-        keep_targets = [f"{discovery_id}:", f"{main_id}:{settings.keep_path.relative_to(settings.main_library_path).as_posix()}"]
-        keep_starred(navidrome, discovery_id, settings, keep_targets)
+        keep_target = f"{main_id}:{settings.keep_path.relative_to(settings.main_library_path).as_posix()}"
+        keep_starred(navidrome, discovery_id, settings, [f"{discovery_id}:", keep_target])
+        if settings.import_path is not None:
+            import_downloads(settings.import_path, settings.keep_path, keep_target, settings.pending_scan_file)
         if settings.delete_playlist is not None and settings.trash_path is not None:
-            trash_listed(navidrome, settings.delete_playlist, folders, settings.trash_path, settings.pending_scan_file)
+            trash_listed(navidrome, (settings.delete_playlist, username), folders, settings.trash_path, settings.pending_scan_file)
+        if settings.requests is not None and settings.trash_path is not None:
+            asked = settings.requests
+            trash_listed(navidrome, (asked.remove_playlist, asked.user), folders, settings.trash_path, settings.pending_scan_file)
+            restore_listed(navidrome, (asked.restore_playlist, asked.user), folders, settings.trash_path, settings.pending_scan_file)
         if not frequent:
             add_pending_scans(settings.pending_scan_file, [f"{discovery_id}:"])
             empty_folder(settings.discovery_path)
