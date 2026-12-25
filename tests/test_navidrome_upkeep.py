@@ -213,7 +213,7 @@ def test_keeps_a_starred_track_across_drives_that_refuse_modes_and_times(env: En
     env.state.starred = ["Weekly/a.flac"]
     env.run(frequent=True)
     assert (env.keep / "Weekly/a.flac").read_bytes() == b"a" * 100
-    assert not (env.keep / "Weekly/.a.flac.part").exists()
+    assert [file.name for file in (env.keep / "Weekly").iterdir()] == ["a.flac"]
     assert not (env.discovery / "Weekly/a.flac").exists()
 
 
@@ -263,7 +263,7 @@ def test_delete_playlist(env: Env) -> None:
     (env.main / "Artist/Album/x.flac").write_bytes(b"x" * 10)
     env.state.entries = [
         {"id": "e1", "mediaFileId": "f1", "libraryId": 1, "path": "Artist/Album/x.flac"},
-        {"id": "e2", "mediaFileId": "f2", "libraryId": 1, "path": "Artist/Album/gone.flac"},
+        {"id": "e2", "mediaFileId": "f2", "libraryId": 1, "path": "Artist/Album/gone.flac", "missing": True},
         {"id": "e3", "mediaFileId": "f3", "libraryId": 7, "path": "z.flac"},
     ]
     env.run(frequent=True)
@@ -320,3 +320,91 @@ def test_without_a_delete_playlist_nothing_is_trashed(env: Env) -> None:
     env.run(frequent=True)
     assert (env.main / "Artist/x.flac").exists()
     assert not env.state.unlisted
+
+
+def trashed(env: Env, track: pathlib.Path, days_ago: int) -> pathlib.Path:
+    """Put a file in the trash, as if the track had been trashed that long ago. It holds the number of days."""
+    day = navidrome_upkeep.today() - datetime.timedelta(days=days_ago)
+    file = env.trash / day.isoformat() / track.resolve().relative_to("/")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(str(days_ago))
+    return file
+
+
+def entry(path: str, *, library: int = 1) -> dict[str, object]:
+    """An entry of the delete playlist, alone in it."""
+    return {"id": "1", "mediaFileId": "S", "libraryId": library, "path": path}
+
+
+def rename_across_drives(self: pathlib.Path, target: pathlib.Path) -> None:
+    raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+
+def test_the_weekly_run_keeps_the_missing_entries_of_trashed_tracks(env: Env) -> None:
+    trashed(env, env.discovery / "Weekly/z.flac", 3)
+    env.state.missing = [{"id": "Z", "libraryId": 2, "path": "Weekly/z.flac"}, {"id": "Y", "libraryId": 2, "path": "Weekly/y.flac"}]
+    env.run(frequent=False)
+    assert env.state.deleted_missing == ["Y"]
+
+
+def test_a_track_trashed_again_keeps_its_missing_entry(env: Env) -> None:
+    old = trashed(env, env.main / "x.flac", 31)
+    recent = trashed(env, env.main / "x.flac", 3)
+    env.state.missing = [{"id": "X", "libraryId": 1, "path": "x.flac"}]
+    env.run(frequent=True)
+    assert not old.exists()
+    assert recent.exists()
+    assert env.state.deleted_missing == []
+
+
+def test_a_track_both_starred_and_to_delete_is_trashed(env: Env) -> None:
+    env.state.starred = ["Weekly/a.flac"]
+    env.state.entries = [entry("Weekly/a.flac", library=2)]
+    env.run(frequent=True)
+    assert not (env.discovery / "Weekly/a.flac").exists()
+    assert not (env.keep / "Weekly/a.flac").exists()
+
+
+def test_a_track_moved_since_the_last_scan_stays_in_the_playlist(env: Env) -> None:
+    env.state.entries = [entry("moved.flac")]
+    env.run(frequent=True)
+    assert env.state.entries
+    # So that the next run knows where it went
+    assert env.state.scans == [["1:."]]
+    env.state.entries = [{**entry("moved.flac"), "missing": True}]
+    env.run(frequent=True)
+    assert env.state.entries == []
+
+
+def test_a_track_twice_in_the_playlist_is_trashed_once(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.entries = [entry("x.flac"), {**entry("x.flac"), "id": "2"}]
+    env.run(frequent=True)
+    assert not (env.main / "x.flac").exists()
+    assert env.state.entries == []
+    assert "Couldn't trash" not in caplog.text
+
+
+def test_a_copy_cut_short_leaves_the_track_and_the_rest_goes_on(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.entries = [entry("x.flac")]
+
+    def copy_nothing(_source: pathlib.Path, target: pathlib.Path) -> None:
+        target.write_bytes(b"")
+
+    monkeypatch.setattr(pathlib.Path, "rename", rename_across_drives)
+    monkeypatch.setattr(shutil, "copyfile", copy_nothing)
+    env.run(frequent=False)
+    assert (env.main / "x.flac").exists()
+    assert env.state.entries
+    # The weekly run got to its end
+    assert list(env.discovery.iterdir()) == []
+
+
+def test_a_track_with_the_longest_name_is_kept_across_drives(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "é" * 125 + ".flac"
+    (env.discovery / "Weekly" / name).write_bytes(b"long")
+    env.state.starred = [f"Weekly/{name}"]
+    monkeypatch.setattr(pathlib.Path, "rename", rename_across_drives)
+    env.run(frequent=True)
+    assert (env.keep / "Weekly" / name).read_bytes() == b"long"
