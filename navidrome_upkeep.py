@@ -14,7 +14,8 @@ never deletes anything. This script, run with its TOML settings file as argument
    then, which waits for the next run. Any other failure until then stops the script before it deletes anything.
 5. Rescan only the folders that changed, so a large main library isn't walked. A track moved between libraries within
    one scan stays the same track for Navidrome.
-6. Weekly only: remove the deleted tracks from Navidrome's missing files.
+6. Weekly only: remove the deleted tracks from Navidrome's missing files. An entry whose file is there after all stays,
+   for the scan that will see it, here as in step 7.
 7. Delete the trash folders older than the trash delay, removing their tracks from Navidrome's missing files only then:
    until that point, a track moved back to its old path gets its stars and play counts back, one of the discovery
    library only until the next weekly run (step 6). This relies on Navidrome keeping missing files (`Scanner.PurgeMissing = "never"`, its default) (D-04).
@@ -694,16 +695,28 @@ def trashed_paths(day_folder: pathlib.Path) -> set[pathlib.Path]:
     }
 
 
-def remove_missing(navidrome: Navidrome, discovery_id: int) -> None:
+def remove_missing(navidrome: Navidrome, discovery_id: int, settings: Settings) -> None:
     """Remove the discovery library's missing tracks from Navidrome, leaving every other library's alone.
+
+    A track whose file is there after all, still in the discovery folder or moved to the keep folder, stays too: its entry
+    holds its star and play counts until a scan sees the file, which Navidrome's last one didn't, if a drive failed it.
 
     Args:
         navidrome: The logged-in API.
         discovery_id: The discovery library's id.
+        settings: The settings.
+
+    Raises:
+        OSError: It can't be told whether a file is there.
     """
     missing = list_missing(navidrome, [("library_id", str(discovery_id))])
     # Filtered again: another library's missing files may only be its drive briefly down (D-04)
-    ids = [str(song["id"]) for song in missing if song.get("libraryId") == discovery_id]
+    ids = [
+        str(song["id"])
+        for song in missing
+        if song.get("libraryId") == discovery_id
+        and all(is_gone(folder / typing.cast("str", song["path"])) for folder in (settings.discovery_path, settings.keep_path))
+    ]
     delete_missing(navidrome, ids)
     logger.info("Removed %d missing tracks from the discovery library", len(ids))
 
@@ -729,7 +742,9 @@ def empty_old_trash(navidrome: Navidrome, trash: pathlib.Path, days: int, folder
             str(song["id"])
             for song in list_missing(navidrome)
             if (library := folders.get(typing.cast("int", song.get("libraryId")))) is not None
-            and (library / typing.cast("str", song["path"])).resolve() in old_paths - later
+            and (path := (library / typing.cast("str", song["path"])).resolve()) in old_paths - later
+            # Copied back to its old path, but not scanned yet: the entry is its history
+            and is_gone(path)
         ]
         delete_missing(navidrome, ids)
         shutil.rmtree(day_folder)
@@ -837,7 +852,7 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
             empty_folder(settings.discovery_path, left)
         scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes)
         if not frequent:
-            remove_missing(navidrome, discovery_id)
+            remove_missing(navidrome, discovery_id, settings)
         if settings.trash_path is not None:
             empty_old_trash(navidrome, settings.trash_path, settings.trash_days, folders)
 

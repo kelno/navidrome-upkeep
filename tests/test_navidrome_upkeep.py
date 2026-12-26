@@ -622,3 +622,24 @@ def test_an_older_failed_scan_does_not_stop_a_run(env: Env) -> None:
     env.state.on_scan = work
     env.run(frequent=True)
     assert not (env.root / "pending").exists()
+
+
+def test_a_missing_entry_whose_file_is_there_stays(env: Env) -> None:
+    # Moved to the keep folder, but Navidrome couldn't read that folder in its last scan: this entry holds the star
+    (env.keep / "Weekly").mkdir()
+    (env.keep / "Weekly/kept.flac").write_bytes(b"k")
+    # Still in the discovery folder after the weekly run, where another file has its place in the keep folder
+    (env.keep / "Weekly/a.flac").write_bytes(b"other")
+    env.state.starred = env.state.starred_missing = ["Weekly/a.flac"]
+    env.state.missing = [{"id": name, "libraryId": 2, "path": f"Weekly/{name}.flac"} for name in ("kept", "a", "b")]
+    env.run(frequent=False)
+    assert env.state.deleted_missing == ["b"]
+
+
+def test_a_trashed_track_copied_back_keeps_its_entry_once_the_trash_is_deleted(env: Env) -> None:
+    old = trashed(env, env.main / "x.flac", 31)
+    (env.main / "x.flac").write_bytes(b"x")
+    env.state.missing = [{"id": "X", "libraryId": 1, "path": "x.flac"}]
+    env.run(frequent=True)
+    assert not old.exists()
+    assert env.state.deleted_missing == []
