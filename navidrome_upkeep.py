@@ -617,20 +617,27 @@ def scan(navidrome: Navidrome, targets: list[str], timeout_minutes: int) -> None
     logger.info("Rescanned %s", ", ".join(targets))
 
 
-def scan_pending(navidrome: Navidrome, pending_scan: pathlib.Path, timeout_minutes: int) -> None:
+def scan_pending(navidrome: Navidrome, pending_scan: pathlib.Path, timeout_minutes: int, folders: dict[int, pathlib.Path]) -> None:
     """Rescan the folders listed in the pending scans file, if any, then remove it.
 
     Args:
         navidrome: The logged-in API.
         pending_scan: The pending scans file.
         timeout_minutes: How long to wait for the scan.
+        folders: Each library's folder, by library id.
 
     Raises:
         RuntimeError: Navidrome refused the scan, failed it, or still scans past the timeout.
     """
     if not pending_scan.exists():
         return
-    targets = list(dict.fromkeys(line for line in pending_scan.read_text().splitlines() if line))
+    targets: list[str] = []
+    for target in dict.fromkeys(line for line in pending_scan.read_text().splitlines() if line):
+        # Navidrome refuses a whole scan for one library it no longer has, and would at every run
+        if target.partition(":")[0] in map(str, folders):
+            targets.append(target)
+        else:
+            logger.warning("Not rescanned, since Navidrome no longer has this library: %s", target)
     if targets:
         scan(navidrome, targets, timeout_minutes)
     pending_scan.unlink()
@@ -851,7 +858,7 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         # and the weekly run deletes what it doesn't find there under the name Navidrome has (D-04)
         if not frequent:
             add_pending_scans(settings.pending_scan_file, [f"{discovery_id}:"])
-            scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes)
+            scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes, folders)
 
         # Before the starred tracks move: a track both starred and to delete is trashed
         left: set[pathlib.Path] = set()
@@ -864,7 +871,7 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
             left |= {source for source in list_starred(navidrome, discovery_id, settings.discovery_path) if not is_gone(source)}
             add_pending_scans(settings.pending_scan_file, [f"{discovery_id}:"])
             empty_folder(settings.discovery_path, left)
-        scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes)
+        scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes, folders)
         if not frequent:
             remove_missing(navidrome, discovery_id, settings)
         if settings.trash_path is not None:

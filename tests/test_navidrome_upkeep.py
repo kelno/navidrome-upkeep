@@ -666,6 +666,17 @@ def test_a_playlist_edited_while_its_tracks_move_loses_only_the_trashed_ones(env
     assert (env.main / "z.flac").exists()
 
 
+def test_a_pending_scan_of_a_library_navidrome_no_longer_has_is_dropped(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    (env.root / "pending").write_text("9:\n1:Artist\n")
+    env.run(frequent=True)
+    assert env.state.scans == [["1:Artist"]]
+    assert "9:" in caplog.text
+    (env.root / "pending").write_text("9:\n")
+    env.run(frequent=True)
+    assert len(env.state.scans) == 1
+    assert not (env.root / "pending").exists()
+
+
 def test_two_tracks_of_one_file_both_leave_the_playlist(env: Env) -> None:
     (env.main / "x.flac").write_bytes(b"x")
     (env.main / "link.flac").symlink_to(env.main / "x.flac")
