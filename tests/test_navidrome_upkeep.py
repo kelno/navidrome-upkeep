@@ -31,6 +31,8 @@ class FakeState:
     starred: list[str] = dataclasses.field(default_factory=list)
     # The starred tracks it has as missing, whether or not they are on disk
     starred_missing: list[str] = dataclasses.field(default_factory=list)
+    # The main library's tracks it knows
+    known: list[str] = dataclasses.field(default_factory=list)
     scanning: bool = False
     # The error of its last scan, none after one that worked
     scan_error: str = ""
@@ -103,11 +105,7 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
             query = urllib.parse.parse_qs(url.query)
             answers: dict[str, object] = {
                 "/api/library": [{"id": 1, "path": MAIN_NAVIDROME_PATH}, {"id": 2, "path": state.discovery_path}],
-                "/api/song": [
-                    {"libraryId": 2, "starred": True, "path": path, "missing": path in state.starred_missing}
-                    for path in state.starred
-                    if "missing" not in query or query["missing"] == [str(path in state.starred_missing).lower()]
-                ],
+                "/api/song": find_songs(state, query) if url.path == "/api/song" else [],
                 "/api/missing": state.missing,
                 "/api/playlist": [
                     {"id": "P0", "name": "delete", "ownerName": "someone else"},
@@ -223,6 +221,7 @@ def test_frequent_gives_up_while_another_run_holds_the_lock(env: Env) -> None:
 
 def test_frequent_keeps_a_starred_track(env: Env) -> None:
     env.state.starred = ["Weekly/a.flac"]
+    env.state.known = ["_to-sort/Weekly/a.flac"]
     env.run(frequent=True)
     assert (env.keep / "Weekly/a.flac").read_bytes() == b"a" * 100
     assert not (env.discovery / "Weekly/a.flac").exists()
@@ -621,6 +620,7 @@ def test_the_weekly_run_finds_a_discovery_track_renamed_since_the_last_scan(env:
 
 def test_a_scan_that_failed_is_done_again_by_the_next_run(env: Env) -> None:
     env.state.starred = ["Weekly/a.flac"]
+    env.state.known = ["_to-sort/Weekly/a.flac"]
     env.state.scan_error = "database is locked"
     with pytest.raises(RuntimeError, match="database is locked"):
         env.run(frequent=True)
@@ -638,6 +638,7 @@ def test_an_older_failed_scan_does_not_stop_a_run(env: Env) -> None:
         env.state.scan_error = ""
 
     env.state.on_scan = work
+    env.state.known = ["_to-sort/Weekly/a.flac"]
     env.run(frequent=True)
     assert not (env.root / "pending").exists()
 
@@ -684,6 +685,34 @@ def test_a_playlist_edited_while_its_tracks_move_loses_only_the_trashed_ones(env
     assert (env.main / "z.flac").exists()
 
 
+@pytest.mark.parametrize("frequent", [True, False])
+def test_a_kept_track_its_scan_missed_is_scanned_again(env: Env, *, frequent: bool) -> None:
+    env.state.starred = ["Weekly/a.flac"]
+    # Navidrome saw it go, but couldn't read the keep folder, and only logged that
+    env.state.missing = [{"id": "a", "libraryId": 2, "path": "Weekly/a.flac"}]
+    env.run(frequent=frequent)
+    assert env.state.deleted_missing == []
+    env.state.starred = []
+    env.state.scans = []
+    env.run(frequent=True)
+    assert env.state.scans == [["2:", "1:_to-sort"]]
+    # Each weekly run has another go, rather than every frequent one
+    env.run(frequent=True)
+    assert len(env.state.scans) == 1
+    env.run(frequent=False)
+    env.run(frequent=True)
+    assert env.state.scans[1:] == [["2:"], ["2:"], ["2:", "1:_to-sort"]]
+
+
+def test_a_second_download_of_a_kept_track_loses_its_missing_entry(env: Env) -> None:
+    (env.keep / "Weekly").mkdir()
+    (env.keep / "Weekly/a.flac").write_bytes(b"a" * 100)
+    env.state.known = ["_to-sort/Weekly/a.flac"]
+    env.state.missing = [{"id": "again", "libraryId": 2, "path": "Weekly/a.flac"}]
+    env.run(frequent=False)
+    assert env.state.deleted_missing == ["again"]
+
+
 def test_a_removal_of_missing_entries_that_fails_once_does_not_fail_the_run(env: Env) -> None:
     env.state.missing = [{"id": "b", "libraryId": 2, "path": "Weekly/b.flac"}]
     env.state.failing_removals = 1
@@ -711,6 +740,22 @@ def test_a_pending_scan_of_a_library_navidrome_no_longer_has_is_dropped(env: Env
     env.run(frequent=True)
     assert len(env.state.scans) == 1
     assert not (env.root / "pending").exists()
+
+
+def test_a_keep_folder_that_cannot_be_read_spares_the_missing_entry(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.state.missing = [{"id": "b", "libraryId": 2, "path": "Weekly/b.flac"}]
+    (env.keep / "Weekly").mkdir()
+    with monkeypatch.context() as patched:
+        fail_to_stat(patched, env.keep / "Weekly")
+        env.run(frequent=False)
+    assert env.state.deleted_missing == []
+
+
+def test_removing_the_entry_of_a_starred_track_is_told(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    env.state.missing = [{"id": "s", "libraryId": 2, "path": "Weekly/vanished.flac", "starred": True}]
+    env.run(frequent=False)
+    assert env.state.deleted_missing == ["s"]
+    assert "Weekly/vanished.flac" in caplog.text
 
 
 def test_two_tracks_of_one_file_both_leave_the_playlist(env: Env) -> None:
