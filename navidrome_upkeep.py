@@ -319,7 +319,8 @@ def add_pending_scans(pending_scan: pathlib.Path, targets: list[str]) -> None:
         targets: Folders as `<library id>:<folder in the library>`.
     """
     with pending_scan.open("a") as file:
-        file.writelines(f"{target}\n" for target in targets)
+        # A line feed first: a killed run may have left a line cut short, which the first one here would join
+        file.writelines(["\n", *(f"{target}\n" for target in targets)])
 
 
 def move_file(source: pathlib.Path, target: pathlib.Path) -> None:

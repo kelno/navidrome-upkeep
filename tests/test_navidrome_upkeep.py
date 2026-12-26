@@ -783,3 +783,10 @@ def test_pending_scans_that_cannot_be_read_once_stop_the_weekly_run(env: Env, mo
         with pytest.raises(OSError, match="drive down"):
             env.run(frequent=False)
     assert (env.discovery / "Weekly/a.flac").exists()
+
+
+def test_a_pending_line_cut_short_does_not_spoil_the_next_ones(env: Env) -> None:
+    (env.root / "pending").write_text("2")
+    env.run(frequent=False)
+    # Before and after emptying the discovery folder
+    assert env.state.scans == [["2:"], ["2:"]]
