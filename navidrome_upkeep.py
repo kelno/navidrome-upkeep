@@ -532,6 +532,18 @@ def empty_folder(folder: pathlib.Path, spared: set[pathlib.Path]) -> None:
     logger.info("Emptied %s, but for the tracks still to trash or keep", folder)
 
 
+def scan_status(navidrome: Navidrome) -> Json:
+    """Navidrome's scan status, whichever library is scanned.
+
+    Args:
+        navidrome: The logged-in API.
+
+    Returns:
+        The `scanStatus` object: `scanning`, and `error` when the last scan failed.
+    """
+    return typing.cast("Json", navidrome.subsonic("getScanStatus")["scanStatus"])
+
+
 def is_scanning(navidrome: Navidrome) -> bool:
     """Whether Navidrome is scanning any library.
 
@@ -541,7 +553,7 @@ def is_scanning(navidrome: Navidrome) -> bool:
     Returns:
         True while a scan runs.
     """
-    return bool(typing.cast("Json", navidrome.subsonic("getScanStatus")["scanStatus"]).get("scanning"))
+    return bool(scan_status(navidrome).get("scanning"))
 
 
 def wait_for_scan(navidrome: Navidrome, deadline: float, what: str) -> None:
@@ -573,7 +585,7 @@ def scan(navidrome: Navidrome, targets: list[str], timeout_minutes: int) -> None
         timeout_minutes: How long to wait in all.
 
     Raises:
-        RuntimeError: Navidrome refused the scan, or still scans past the timeout.
+        RuntimeError: Navidrome refused the scan, failed it, or still scans past the timeout.
     """
     deadline = time.monotonic() + timeout_minutes * 60
     if is_scanning(navidrome):
@@ -583,6 +595,10 @@ def scan(navidrome: Navidrome, targets: list[str], timeout_minutes: int) -> None
     navidrome.subsonic("startScan", query=[("target", target) for target in targets])
     time.sleep(SCAN_POLL_SECONDS)
     wait_for_scan(navidrome, deadline, f"its scan of {', '.join(targets)}")
+    # A scan that worked clears the error of an earlier one
+    if error := scan_status(navidrome).get("error"):
+        msg = f"Navidrome's scan of {', '.join(targets)} failed: {error}"
+        raise RuntimeError(msg)
     logger.info("Rescanned %s", ", ".join(targets))
 
 
@@ -595,7 +611,7 @@ def scan_pending(navidrome: Navidrome, pending_scan: pathlib.Path, timeout_minut
         timeout_minutes: How long to wait for the scan.
 
     Raises:
-        RuntimeError: Navidrome refused the scan, or still scans past the timeout.
+        RuntimeError: Navidrome refused the scan, failed it, or still scans past the timeout.
     """
     if not pending_scan.exists():
         return

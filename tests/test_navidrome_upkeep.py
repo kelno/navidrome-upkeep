@@ -32,6 +32,8 @@ class FakeState:
     # The starred tracks it has as missing, whether or not they are on disk
     starred_missing: list[str] = dataclasses.field(default_factory=list)
     scanning: bool = False
+    # The error of its last scan, none after one that worked
+    scan_error: str = ""
     entries: list[dict[str, object]] = dataclasses.field(default_factory=list)
     missing: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # Recorded calls
@@ -94,7 +96,9 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
                     {"id": PLAYLIST_ID, "name": "delete", "ownerName": USERNAME},
                 ],
                 f"/api/playlist/{PLAYLIST_ID}/tracks": state.entries,
-                "/rest/getScanStatus": {"subsonic-response": {"status": "ok", "scanStatus": {"scanning": state.scanning}}},
+                "/rest/getScanStatus": {
+                    "subsonic-response": {"status": "ok", "scanStatus": {"scanning": state.scanning, "error": state.scan_error}}
+                },
                 "/rest/startScan": {"subsonic-response": {"status": "ok"}},
             }
             if url.path == "/rest/startScan":
@@ -595,3 +599,26 @@ def test_the_weekly_run_finds_a_discovery_track_renamed_since_the_last_scan(env:
     day_folder = env.trash / navidrome_upkeep.today().isoformat()
     kept, in_trash = env.keep / "Weekly/renamed.flac", day_folder / (env.discovery / "Weekly/renamed.flac").resolve().relative_to("/")
     assert (kept if starred else in_trash).read_bytes() == b"a" * 100
+
+
+def test_a_scan_that_failed_is_done_again_by_the_next_run(env: Env) -> None:
+    env.state.starred = ["Weekly/a.flac"]
+    env.state.scan_error = "database is locked"
+    with pytest.raises(RuntimeError, match="database is locked"):
+        env.run(frequent=True)
+    env.state.starred = []
+    env.state.scan_error = ""
+    env.run(frequent=True)
+    assert env.state.scans == [["2:", "1:_to-sort"]] * 2
+
+
+def test_an_older_failed_scan_does_not_stop_a_run(env: Env) -> None:
+    env.state.starred = ["Weekly/a.flac"]
+    env.state.scan_error = "database is locked"
+
+    def work(_targets: list[str]) -> None:
+        env.state.scan_error = ""
+
+    env.state.on_scan = work
+    env.run(frequent=True)
+    assert not (env.root / "pending").exists()
