@@ -764,3 +764,22 @@ def test_two_tracks_of_one_file_both_leave_the_playlist(env: Env) -> None:
     env.state.entries = [entry("x.flac"), {**entry("link.flac"), "id": "2", "mediaFileId": "L"}]
     env.run(frequent=True)
     assert env.state.entries == []
+
+
+def test_a_pending_scan_navidrome_cannot_read_never_blocks_the_runs(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    # A folder's name may hold what only looks like a line end, or a true one, and a killed run may leave a line half written
+    (env.root / "pending").write_text("1:One\u2028folder\n1:Two\nfolders\n1")
+    env.run(frequent=True)
+    assert env.state.scans == [["1:One\u2028folder", "1:Two"]]
+    assert "folders" in caplog.text
+    assert not (env.root / "pending").exists()
+
+
+def test_pending_scans_that_cannot_be_read_once_stop_the_weekly_run(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = env.root / "pending"
+    pending.write_text("2:\n")
+    with monkeypatch.context() as patched:
+        fail_to_stat(patched, pending)
+        with pytest.raises(OSError, match="drive down"):
+            env.run(frequent=False)
+    assert (env.discovery / "Weekly/a.flac").exists()

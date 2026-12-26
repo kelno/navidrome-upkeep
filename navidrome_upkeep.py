@@ -666,15 +666,18 @@ def scan_pending(navidrome: Navidrome, pending_scan: pathlib.Path, timeout_minut
     Raises:
         RuntimeError: Navidrome refused the scan, failed it, or still scans past the timeout.
     """
-    if not pending_scan.exists():
+    if is_gone(pending_scan):
         return
     targets: list[str] = []
-    for target in dict.fromkeys(line for line in pending_scan.read_text().splitlines() if line):
-        # Navidrome refuses a whole scan for one library it no longer has, and would at every run
-        if target.partition(":")[0] in map(str, folders):
+    # Split at line feeds only: a folder's name can hold the other characters `splitlines` takes for line ends
+    for target in dict.fromkeys(line for line in pending_scan.read_text().split("\n") if line):
+        library, separator, _ = target.partition(":")
+        # Navidrome refuses a whole scan for one target it can't read, or whose library it no longer has, and would at every
+        # run. A line can be cut short by a kill, or by a line feed in a folder's name
+        if separator and library in map(str, folders):
             targets.append(target)
         else:
-            logger.warning("Not rescanned, since Navidrome no longer has this library: %s", target)
+            logger.warning("Not rescanned, since it names no library Navidrome has: %s", target)
     if targets:
         scan(navidrome, targets, timeout_minutes)
     pending_scan.unlink()
