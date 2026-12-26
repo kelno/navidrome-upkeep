@@ -8,7 +8,7 @@ A companion script for [Explo](https://github.com/LumePart/Explo) and [Navidrome
 - **empties the discovery library** before each weekly run, once the starred tracks are safe;
 - **deletes from any player** (optional): add a track to a playlist of yours, such as `delete`, and within minutes it moves to a dated trash folder outside your libraries, where it stays 30 days (or what you set) before it's deleted for good.
 
-Written against Navidrome 0.64, with the discovery folder added as a second library. Standard library only: Python 3.13 or later, on Linux (it uses `fcntl` and `systemctl`).
+Written against Navidrome 0.64 and 0.66, with the discovery folder added as a second library. Standard library only: Python 3.13 or later, on Linux (it uses `fcntl` and `systemctl`).
 
 ## How it works
 
