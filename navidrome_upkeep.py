@@ -392,7 +392,7 @@ def keep_starred(
         navidrome.api(
             "GET",
             "/api/song",
-            query=[("starred", "true"), ("library_id", str(discovery_id)), ("missing", "false"), ("_start", "0"), ("_end", str(PAGE_END))],
+            query=[("starred", "true"), ("library_id", str(discovery_id)), ("_start", "0"), ("_end", str(PAGE_END))],
         ),
     )
     left: set[pathlib.Path] = set()
@@ -406,7 +406,9 @@ def keep_starred(
         if source in still_to_trash:
             continue
         if is_gone(source):
-            logger.warning("Starred but not on disk, skipped: %s", source)
+            # The disk tells, not Navidrome's own mark: it has a whole library as missing after a scan without its drive
+            if not song.get("missing"):
+                logger.warning("Starred but not on disk, skipped: %s", source)
             continue
         if not is_gone(target):
             if target.stat().st_size != source.stat().st_size:

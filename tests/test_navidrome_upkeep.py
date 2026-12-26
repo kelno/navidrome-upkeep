@@ -29,6 +29,8 @@ class FakeState:
 
     discovery_path: str
     starred: list[str] = dataclasses.field(default_factory=list)
+    # The starred tracks it has as missing, whether or not they are on disk
+    starred_missing: list[str] = dataclasses.field(default_factory=list)
     scanning: bool = False
     entries: list[dict[str, object]] = dataclasses.field(default_factory=list)
     missing: list[dict[str, object]] = dataclasses.field(default_factory=list)
@@ -79,7 +81,11 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
             query = urllib.parse.parse_qs(url.query)
             answers: dict[str, object] = {
                 "/api/library": [{"id": 1, "path": MAIN_NAVIDROME_PATH}, {"id": 2, "path": state.discovery_path}],
-                "/api/song": [{"libraryId": 2, "starred": True, "path": path} for path in state.starred],
+                "/api/song": [
+                    {"libraryId": 2, "starred": True, "path": path, "missing": path in state.starred_missing}
+                    for path in state.starred
+                    if "missing" not in query or query["missing"] == [str(path in state.starred_missing).lower()]
+                ],
                 "/api/missing": state.missing,
                 "/api/playlist": [
                     {"id": "P0", "name": "delete", "ownerName": "someone else"},
@@ -533,3 +539,16 @@ def test_a_place_that_cannot_be_read_once_is_not_taken_for_a_free_one(env: Env, 
         env.run(frequent=False)
     assert taken.read_bytes() == b"0"
     assert (env.discovery / "Weekly/a.flac").exists()
+
+
+@pytest.mark.parametrize("frequent", [True, False])
+def test_a_starred_track_navidrome_wrongly_has_as_missing_is_kept(env: Env, *, frequent: bool) -> None:
+    env.state.starred = env.state.starred_missing = ["Weekly/a.flac"]
+    env.run(frequent=frequent)
+    assert (env.keep / "Weekly/a.flac").read_bytes() == b"a" * 100
+
+
+def test_a_starred_track_gone_for_good_is_not_warned_about(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    env.state.starred = env.state.starred_missing = ["Weekly/gone.flac"]
+    env.run(frequent=True)
+    assert "Starred but not on disk" not in caplog.text
