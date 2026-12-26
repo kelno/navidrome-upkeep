@@ -318,7 +318,7 @@ def add_pending_scans(pending_scan: pathlib.Path, targets: list[str]) -> None:
         pending_scan: The pending scans file.
         targets: Folders as `<library id>:<folder in the library>`.
     """
-    with pending_scan.open("a") as file:
+    with pending_scan.open("a", encoding="utf-8") as file:
         # A line feed first: a killed run may have left a line cut short, which the first one here would join
         file.writelines(["\n", *(f"{target}\n" for target in targets)])
 
@@ -670,8 +670,10 @@ def scan_pending(navidrome: Navidrome, pending_scan: pathlib.Path, timeout_minut
     if is_gone(pending_scan):
         return
     targets: list[str] = []
-    # Split at line feeds only: a folder's name can hold the other characters `splitlines` takes for line ends
-    for target in dict.fromkeys(line for line in pending_scan.read_text().split("\n") if line):
+    # Split at line feeds only: a folder's name can hold the other characters Python takes for line ends. A line cut short
+    # may end in the middle of a character
+    lines = pending_scan.read_text(encoding="utf-8", errors="replace", newline="").split("\n")
+    for target in dict.fromkeys(line for line in lines if line):
         library, separator, _ = target.partition(":")
         # Navidrome refuses a whole scan for one target it can't read, or whose library it no longer has, and would at every
         # run. A line can be cut short by a kill, or by a line feed in a folder's name

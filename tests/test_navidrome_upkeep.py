@@ -790,3 +790,10 @@ def test_a_pending_line_cut_short_does_not_spoil_the_next_ones(env: Env) -> None
     env.run(frequent=False)
     # Before and after emptying the discovery folder
     assert env.state.scans == [["2:"], ["2:"]]
+
+
+def test_a_pending_line_of_any_characters_is_read(env: Env) -> None:
+    # A carriage return in a folder's name, and a line cut in the middle of a character
+    (env.root / "pending").write_bytes("1:One\rTwo\n1:Café".encode()[:-1])
+    env.run(frequent=True)
+    assert env.state.scans == [["1:One\rTwo", "1:Caf\ufffd"]]
