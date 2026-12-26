@@ -552,3 +552,21 @@ def test_a_starred_track_gone_for_good_is_not_warned_about(env: Env, caplog: pyt
     env.state.starred = env.state.starred_missing = ["Weekly/gone.flac"]
     env.run(frequent=True)
     assert "Starred but not on disk" not in caplog.text
+
+
+@pytest.mark.parametrize("star", ["Weekly/b.flac", "Weekly/deep/d.flac"])
+def test_a_track_starred_while_the_weekly_run_moves_others_is_spared(env: Env, monkeypatch: pytest.MonkeyPatch, star: str) -> None:
+    (env.discovery / "Weekly/deep").mkdir()
+    (env.discovery / "Weekly/deep/d.flac").write_bytes(b"d")
+    env.state.starred = ["Weekly/a.flac"]
+    real_move = navidrome_upkeep.move_file
+
+    def move_while_the_user_stars(source: pathlib.Path, target: pathlib.Path) -> None:
+        real_move(source, target)
+        env.state.starred = ["Weekly/a.flac", star]
+
+    monkeypatch.setattr(navidrome_upkeep, "move_file", move_while_the_user_stars)
+    env.run(frequent=False)
+    assert [file for file in env.discovery.rglob("*") if file.is_file()] == [env.discovery / star]
+    env.run(frequent=True)
+    assert (env.keep / star).exists()

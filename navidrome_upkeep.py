@@ -9,8 +9,8 @@ never deletes anything. This script, run with its TOML settings file as argument
    folder, at its path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), then take it out of the playlist.
 3. Move every starred track of the discovery library to the keep folder, inside the main library, keeping its
    subfolders.
-4. Weekly only: delete everything left in the discovery folder, except a track that couldn't be trashed or kept, which
-   waits for the next run. Any other failure until then stops the script before it deletes anything.
+4. Weekly only: delete everything left in the discovery folder, except a track that couldn't be trashed or is starred by
+   then, which waits for the next run. Any other failure until then stops the script before it deletes anything.
 5. Rescan only the folders that changed, so a large main library isn't walked. A track moved between libraries within
    one scan stays the same track for Navidrome.
 6. Weekly only: remove the deleted tracks from Navidrome's missing files.
@@ -367,26 +367,20 @@ def is_gone(path: pathlib.Path) -> bool:
     return False
 
 
-def keep_starred(
-    navidrome: Navidrome, discovery_id: int, settings: Settings, scan_targets: list[str], still_to_trash: set[pathlib.Path]
-) -> set[pathlib.Path]:
-    """Move each starred track of the discovery library to the keep folder, keeping its subfolders.
+def list_starred(navidrome: Navidrome, discovery_id: int, discovery: pathlib.Path) -> dict[pathlib.Path, Json]:
+    """The user's starred tracks of the discovery library, whether or not they are still on disk.
 
     Args:
         navidrome: The logged-in API.
         discovery_id: The discovery library's id.
-        settings: The settings.
-        scan_targets: The folders to rescan once a track moved, added to the pending scans before any file changes.
-        still_to_trash: Tracks asked to be deleted that couldn't be trashed: left alone, for the next run.
+        discovery: The discovery library's folder.
 
     Returns:
-        The starred tracks that couldn't be kept, because another file has their place.
+        Each track as Navidrome has it, by resolved path.
 
     Raises:
-        RuntimeError: A track's path leads out of its folder.
-        OSError: A move failed.
+        RuntimeError: A track's path leads out of the discovery folder.
     """
-    discovery, keep = settings.discovery_path, settings.keep_path
     songs = typing.cast(
         "list[Json]",
         navidrome.api(
@@ -395,14 +389,35 @@ def keep_starred(
             query=[("starred", "true"), ("library_id", str(discovery_id)), ("_start", "0"), ("_end", str(PAGE_END))],
         ),
     )
-    left: set[pathlib.Path] = set()
-    for song in songs:
+    return {
+        inside(discovery / typing.cast("str", song["path"]), discovery): song
+        for song in songs
         # Checked again: never move a file from another library
-        if song.get("libraryId") != discovery_id or not song.get("starred"):
-            continue
-        relative = pathlib.Path(typing.cast("str", song["path"]))
-        source = inside(discovery / relative, discovery)
-        target = inside(keep / relative, keep)
+        if song.get("libraryId") == discovery_id and song.get("starred")
+    }
+
+
+def keep_starred(
+    navidrome: Navidrome, discovery_id: int, settings: Settings, scan_targets: list[str], still_to_trash: set[pathlib.Path]
+) -> None:
+    """Move each starred track of the discovery library to the keep folder, keeping its subfolders.
+
+    One whose place is taken by another file stays where it is.
+
+    Args:
+        navidrome: The logged-in API.
+        discovery_id: The discovery library's id.
+        settings: The settings.
+        scan_targets: The folders to rescan once a track moved, added to the pending scans before any file changes.
+        still_to_trash: Tracks asked to be deleted that couldn't be trashed: left alone, for the next run.
+
+    Raises:
+        RuntimeError: A track's path leads out of its folder.
+        OSError: A move failed.
+    """
+    keep = settings.keep_path
+    for source, song in list_starred(navidrome, discovery_id, settings.discovery_path).items():
+        target = inside(keep / typing.cast("str", song["path"]), keep)
         if source in still_to_trash:
             continue
         if is_gone(source):
@@ -413,7 +428,6 @@ def keep_starred(
         if not is_gone(target):
             if target.stat().st_size != source.stat().st_size:
                 logger.warning("Another file is already at %s: %s stays where it is", target, source)
-                left.add(source)
                 continue
             add_pending_scans(settings.pending_scan_file, scan_targets)
             source.unlink()
@@ -422,7 +436,6 @@ def keep_starred(
         add_pending_scans(settings.pending_scan_file, scan_targets)
         move_file(source, target)
         logger.info("Kept %s", target)
-    return left
 
 
 def trash_listed(
@@ -793,8 +806,10 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         if settings.delete_playlist is not None and settings.trash_path is not None:
             left = trash_listed(navidrome, settings.delete_playlist, folders, settings.trash_path, settings.pending_scan_file)
         keep_targets = [f"{discovery_id}:", f"{main_id}:{settings.keep_path.relative_to(settings.main_library_path).as_posix()}"]
-        left |= keep_starred(navidrome, discovery_id, settings, keep_targets, left)
+        keep_starred(navidrome, discovery_id, settings, keep_targets, left)
         if not frequent:
+            # Listed again: moving the others may have taken long enough for the user to star one more
+            left |= {source for source in list_starred(navidrome, discovery_id, settings.discovery_path) if not is_gone(source)}
             add_pending_scans(settings.pending_scan_file, [f"{discovery_id}:"])
             empty_folder(settings.discovery_path, left)
         scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes)
