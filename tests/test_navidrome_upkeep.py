@@ -36,6 +36,8 @@ class FakeState:
     missing: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # Recorded calls
     scans: list[list[str]] = dataclasses.field(default_factory=list)
+    # What a scan finds, called with its targets
+    on_scan: collections.abc.Callable[[list[str]], None] = lambda _targets: None
     deleted_missing: list[str] = dataclasses.field(default_factory=list)
     unlisted: list[str] = dataclasses.field(default_factory=list)
     calls: int = 0
@@ -97,6 +99,7 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
             }
             if url.path == "/rest/startScan":
                 state.scans.append(query.get("target", []))
+                state.on_scan(state.scans[-1])
             if url.path not in answers:
                 self.send_response(404)
                 self.end_headers()
@@ -262,7 +265,8 @@ def test_weekly_empties_discovery_and_removes_its_missing_tracks_only(env: Env) 
     env.state.missing = [{"id": "m1", "libraryId": 2, "path": "x"}, {"id": "m9", "libraryId": 1, "path": "y"}]
     env.run(frequent=False)
     assert list(env.discovery.iterdir()) == []
-    assert env.state.scans == [["2:"]]
+    # Before and after emptying it
+    assert env.state.scans == [["2:"], ["2:"]]
     assert env.state.deleted_missing == ["m1"]
 
 
@@ -570,3 +574,24 @@ def test_a_track_starred_while_the_weekly_run_moves_others_is_spared(env: Env, m
     assert [file for file in env.discovery.rglob("*") if file.is_file()] == [env.discovery / star]
     env.run(frequent=True)
     assert (env.keep / star).exists()
+
+
+@pytest.mark.parametrize("starred", [True, False])
+def test_the_weekly_run_finds_a_discovery_track_renamed_since_the_last_scan(env: Env, *, starred: bool) -> None:
+    (env.discovery / "Weekly/a.flac").rename(env.discovery / "Weekly/renamed.flac")
+
+    def find_the_new_name(_targets: list[str]) -> None:
+        if starred:
+            env.state.starred = ["Weekly/renamed.flac"]
+        elif env.state.entries:
+            env.state.entries = [entry("Weekly/renamed.flac", library=2)]
+
+    if starred:
+        env.state.starred = ["Weekly/a.flac"]
+    else:
+        env.state.entries = [entry("Weekly/a.flac", library=2)]
+    env.state.on_scan = find_the_new_name
+    env.run(frequent=False)
+    day_folder = env.trash / navidrome_upkeep.today().isoformat()
+    kept, in_trash = env.keep / "Weekly/renamed.flac", day_folder / (env.discovery / "Weekly/renamed.flac").resolve().relative_to("/")
+    assert (kept if starred else in_trash).read_bytes() == b"a" * 100

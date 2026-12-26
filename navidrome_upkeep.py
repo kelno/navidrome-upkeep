@@ -5,6 +5,7 @@ Explo (https://github.com/LumePart/Explo) downloads a weekly discovery playlist 
 never deletes anything. This script, run with its TOML settings file as argument (see `Settings`), does the rest:
 
 1. Log in to Navidrome as the user in the login file (Explo's own env file), whose stars and playlists count.
+   Weekly only: rescan the discovery library first, so that no track is there under a name Navidrome doesn't know.
 2. If a delete playlist is set: move every track of that playlist of the user, whatever its library, to today's trash
    folder, at its path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), then take it out of the playlist.
 3. Move every starred track of the discovery library to the keep folder, inside the main library, keeping its
@@ -800,6 +801,12 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         check_folders(settings, folders)
         discovery_id = library_id(folders, settings.discovery_path)
         main_id = library_id(folders, settings.main_library_path)
+
+        # Stars and playlist entries follow a track renamed in the discovery folder only once Navidrome has rescanned it,
+        # and the weekly run deletes what it doesn't find there under the name Navidrome has (D-04)
+        if not frequent:
+            add_pending_scans(settings.pending_scan_file, [f"{discovery_id}:"])
+            scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes)
 
         # Before the starred tracks move: a track both starred and to delete is trashed
         left: set[pathlib.Path] = set()
