@@ -443,6 +443,8 @@ def keep_starred(
                 continue
             add_pending_scans(settings.pending_scan_file, scan_targets)
             source.unlink()
+            # An earlier run may have been cut short between the copy and this removal
+            kept.append(pathlib.Path(typing.cast("str", song["path"])))
             logger.info("Already kept, removed the discovery copy: %s", target)
             continue
         add_pending_scans(settings.pending_scan_file, scan_targets)
@@ -452,25 +454,45 @@ def keep_starred(
     return kept
 
 
-def is_known(navidrome: Navidrome, main_id: int, settings: Settings, kept: pathlib.Path) -> bool:
-    """Whether Navidrome has seen a file of the keep folder: until then, its star and play counts are on a missing entry.
+def find_kept(navidrome: Navidrome, main_id: int, settings: Settings, path: pathlib.Path) -> Json | None:
+    """A file of the keep folder as Navidrome has it.
 
     Args:
         navidrome: The logged-in API.
         main_id: The main library's id.
         settings: The settings.
-        kept: The file's path in the keep folder.
+        path: The file's path in the keep folder.
 
     Returns:
-        True when Navidrome has it in the main library.
+        The track, or None while Navidrome hasn't seen the file: its star and play counts are then on a missing entry.
     """
-    path = (settings.keep_path.relative_to(settings.main_library_path) / kept).as_posix()
-    query = [("path", path), ("library_id", str(main_id)), ("missing", "false"), ("_start", "0"), ("_end", str(PAGE_END))]
+    library_path = (settings.keep_path.relative_to(settings.main_library_path) / path).as_posix()
+    query = [("path", library_path), ("library_id", str(main_id)), ("missing", "false"), ("_start", "0"), ("_end", str(PAGE_END))]
+    songs = typing.cast("list[Json]", navidrome.api("GET", "/api/song", query=query))
     # Its filter only compares the start of the path
-    return any(
-        song.get("libraryId") == main_id and song["path"] == path
-        for song in typing.cast("list[Json]", navidrome.api("GET", "/api/song", query=query))
-    )
+    return next((song for song in songs if song.get("libraryId") == main_id and song["path"] == library_path), None)
+
+
+def has_star(navidrome: Navidrome, main_id: int, settings: Settings, path: pathlib.Path) -> bool:
+    """Whether a track just kept has its star in the keep folder, which tells that Navidrome saw it move.
+
+    Without it, Navidrome has the file as a new track, or not at all.
+
+    Args:
+        navidrome: The logged-in API.
+        main_id: The main library's id.
+        settings: The settings.
+        path: The file's path in the keep folder.
+
+    Returns:
+        True when it has, False too when Navidrome doesn't answer: the files are safe, so it's not worth failing the run.
+    """
+    try:
+        song = find_kept(navidrome, main_id, settings, path)
+    except OSError as error:
+        logger.warning("Couldn't look for a kept track in Navidrome: %s (%s)", path, error)
+        return False
+    return song is not None and bool(song.get("starred"))
 
 
 def list_entries(navidrome: Navidrome, playlist_id: str) -> list[Json]:
@@ -793,7 +815,7 @@ def remove_missing(navidrome: Navidrome, discovery_id: int, main_id: int, settin
         path = pathlib.Path(typing.cast("str", song["path"]))
         try:
             is_there = not is_gone(settings.discovery_path / path) or (
-                not is_gone(settings.keep_path / path) and not is_known(navidrome, main_id, settings, path)
+                not is_gone(settings.keep_path / path) and find_kept(navidrome, main_id, settings, path) is None
             )
         except OSError as error:
             # Not worth failing the weekly run, which has deleted all it had to: the next one removes it
@@ -941,7 +963,7 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
             empty_folder(settings.discovery_path, left)
         scan_pending(navidrome, settings.pending_scan_file, settings.scan_timeout_minutes, folders)
         # Navidrome only logs a folder it couldn't read, or a scan it skipped for another one
-        unseen = [path for path in kept if not is_known(navidrome, main_id, settings, path)]
+        unseen = [path for path in kept if not has_star(navidrome, main_id, settings, path)]
         if unseen:
             logger.warning("Navidrome's scan didn't see these kept tracks, rescanned at the next run: %s", ", ".join(map(str, unseen)))
             add_pending_scans(settings.pending_scan_file, keep_targets)

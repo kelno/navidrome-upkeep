@@ -45,6 +45,9 @@ class FakeState:
     deleted_missing: list[str] = dataclasses.field(default_factory=list)
     unlisted: list[str] = dataclasses.field(default_factory=list)
     calls: int = 0
+    # The ones it has without the user's star, and whether it fails to look for one
+    known_unstarred: list[str] = dataclasses.field(default_factory=list)
+    failing_search: bool = False
     # How many removals of missing entries fail, as when a scan still holds the database
     failing_removals: int = 0
 
@@ -52,7 +55,11 @@ class FakeState:
 def find_songs(state: FakeState, query: dict[str, list[str]]) -> list[dict[str, object]]:
     """The main library's tracks by the start of their path, or the discovery library's starred ones."""
     if query["library_id"] == ["1"]:
-        return [{"libraryId": 1, "path": path} for path in state.known if path.startswith(query["path"][0])]
+        return [
+            {"libraryId": 1, "path": path, "starred": path not in state.known_unstarred}
+            for path in state.known + state.known_unstarred
+            if path.startswith(query["path"][0])
+        ]
     return [
         {"libraryId": 2, "starred": True, "path": path, "missing": path in state.starred_missing}
         for path in state.starred
@@ -120,7 +127,7 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
             if url.path == "/rest/startScan":
                 state.scans.append(query.get("target", []))
                 state.on_scan(state.scans[-1])
-            if url.path not in answers:
+            if url.path not in answers or (state.failing_search and "path" in query):
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -790,6 +797,29 @@ def test_a_pending_line_cut_short_does_not_spoil_the_next_ones(env: Env) -> None
     env.run(frequent=False)
     # Before and after emptying the discovery folder
     assert env.state.scans == [["2:"], ["2:"]]
+
+
+@pytest.mark.parametrize("failing", [True, False])
+@pytest.mark.parametrize("frequent", [True, False])
+def test_a_kept_track_is_scanned_again_when_its_star_is_not_found_on_it(env: Env, *, frequent: bool, failing: bool) -> None:
+    env.state.starred = ["Weekly/a.flac"]
+    # Seen as a new track, by a scan of the main library only, or not known, since Navidrome didn't answer
+    env.state.known_unstarred = ["_to-sort/Weekly/a.flac"]
+    env.state.failing_search = failing
+    env.run(frequent=frequent)
+    env.state.starred, env.state.scans = [], []
+    env.run(frequent=True)
+    assert env.state.scans == [["2:", "1:_to-sort"]]
+
+
+def test_a_track_whose_move_was_cut_before_its_end_is_checked_too(env: Env) -> None:
+    (env.keep / "Weekly").mkdir()
+    (env.keep / "Weekly/a.flac").write_bytes(b"a" * 100)
+    env.state.starred = ["Weekly/a.flac"]
+    env.run(frequent=True)
+    env.state.starred, env.state.scans = [], []
+    env.run(frequent=True)
+    assert env.state.scans == [["2:", "1:_to-sort"]]
 
 
 def test_a_pending_line_of_any_characters_is_read(env: Env) -> None:
