@@ -484,8 +484,8 @@ def trash_listed(
     playlist_id = str(own[0]["id"])
     day_folder = trash / today().isoformat()
     done: set[str] = set()
-    # By file: a playlist can hold a track twice
-    moves: dict[pathlib.Path, tuple[str, str]] = {}
+    # By file: a playlist can hold a track twice, and two tracks can be links to one file
+    moves: dict[pathlib.Path, tuple[set[str], str]] = {}
     for entry in list_entries(navidrome, playlist_id):
         library = folders.get(typing.cast("int", entry.get("libraryId")))
         if library is None:
@@ -495,7 +495,8 @@ def trash_listed(
         scan_target = f"{entry['libraryId']}:{source.parent.relative_to(library.resolve()).as_posix()}"
         track_id = str(entry["mediaFileId"])
         if not is_gone(source):
-            moves[source] = (track_id, scan_target)
+            track_ids, _ = moves.setdefault(source, (set(), scan_target))
+            track_ids.add(track_id)
         elif entry.get("missing"):
             logger.info("Not on disk, taken out of the playlist: %s", source)
             done.add(track_id)
@@ -505,7 +506,7 @@ def trash_listed(
             logger.info("Not on disk, left in the playlist for the next run, after a rescan of its folder: %s", source)
             add_pending_scans(pending_scan, [scan_target])
     left: set[pathlib.Path] = set()
-    for source, (track_id, scan_target) in moves.items():
+    for source, (track_ids, scan_target) in moves.items():
         target = day_folder / source.relative_to("/")
         if not is_gone(target):
             logger.warning("Already in today's trash, left in the playlist: %s", target)
@@ -519,7 +520,7 @@ def trash_listed(
             left.add(source)
             continue
         logger.info("Trashed %s", source)
-        done.add(track_id)
+        done |= track_ids
     # Listed again: an entry's id is its place in the playlist, and the user may have edited it while the tracks moved. All
     # at once, since Navidrome renumbers the entries after each removal
     entry_ids = [str(entry["id"]) for entry in list_entries(navidrome, playlist_id) if entry["mediaFileId"] in done] if done else []

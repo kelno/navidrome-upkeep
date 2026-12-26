@@ -664,3 +664,11 @@ def test_a_playlist_edited_while_its_tracks_move_loses_only_the_trashed_ones(env
     env.run(frequent=True)
     assert [entry["mediaFileId"] for entry in env.state.entries] == ["z"]
     assert (env.main / "z.flac").exists()
+
+
+def test_two_tracks_of_one_file_both_leave_the_playlist(env: Env) -> None:
+    (env.main / "x.flac").write_bytes(b"x")
+    (env.main / "link.flac").symlink_to(env.main / "x.flac")
+    env.state.entries = [entry("x.flac"), {**entry("link.flac"), "id": "2", "mediaFileId": "L"}]
+    env.run(frequent=True)
+    assert env.state.entries == []
