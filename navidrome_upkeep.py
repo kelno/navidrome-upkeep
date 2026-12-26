@@ -440,6 +440,21 @@ def keep_starred(
         logger.info("Kept %s", target)
 
 
+def list_entries(navidrome: Navidrome, playlist_id: str) -> list[Json]:
+    """A playlist's entries.
+
+    Args:
+        navidrome: The logged-in API.
+        playlist_id: The playlist's id.
+
+    Returns:
+        Each entry: its own `id`, for its place in the playlist, the track's as `mediaFileId`, and the track's fields.
+    """
+    return typing.cast(
+        "list[Json]", navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=[("_start", "0"), ("_end", str(PAGE_END))])
+    )
+
+
 def trash_listed(
     navidrome: Navidrome, playlist_name: str, folders: dict[int, pathlib.Path], trash: pathlib.Path, pending_scan: pathlib.Path
 ) -> set[pathlib.Path]:
@@ -467,34 +482,30 @@ def trash_listed(
     if not own:
         return set()
     playlist_id = str(own[0]["id"])
-    # Each entry has its own id, for its place in the playlist, plus the track's fields
-    entries = typing.cast(
-        "list[Json]", navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=[("_start", "0"), ("_end", str(PAGE_END))])
-    )
     day_folder = trash / today().isoformat()
-    done: list[str] = []
-    # A playlist can hold a track twice
-    moves: dict[pathlib.Path, tuple[list[str], str]] = {}
-    for entry in entries:
+    done: set[str] = set()
+    # By file: a playlist can hold a track twice
+    moves: dict[pathlib.Path, tuple[str, str]] = {}
+    for entry in list_entries(navidrome, playlist_id):
         library = folders.get(typing.cast("int", entry.get("libraryId")))
         if library is None:
             logger.warning("Track of an unknown library, left in the playlist: %s", entry.get("path"))
             continue
         source = inside(library / typing.cast("str", entry["path"]), library)
         scan_target = f"{entry['libraryId']}:{source.parent.relative_to(library.resolve()).as_posix()}"
+        track_id = str(entry["mediaFileId"])
         if not is_gone(source):
-            entry_ids, _ = moves.setdefault(source, ([], scan_target))
-            entry_ids.append(str(entry["id"]))
+            moves[source] = (track_id, scan_target)
         elif entry.get("missing"):
             logger.info("Not on disk, taken out of the playlist: %s", source)
-            done.append(str(entry["id"]))
+            done.add(track_id)
         else:
             # Renamed or gone since the last scan: a rescan of its folder finds it under its new name, or marks it as
             # missing. One moved to another folder is only marked as missing, and leaves the playlist at the next run (D-03)
             logger.info("Not on disk, left in the playlist for the next run, after a rescan of its folder: %s", source)
             add_pending_scans(pending_scan, [scan_target])
     left: set[pathlib.Path] = set()
-    for source, (entry_ids, scan_target) in moves.items():
+    for source, (track_id, scan_target) in moves.items():
         target = day_folder / source.relative_to("/")
         if not is_gone(target):
             logger.warning("Already in today's trash, left in the playlist: %s", target)
@@ -508,10 +519,12 @@ def trash_listed(
             left.add(source)
             continue
         logger.info("Trashed %s", source)
-        done += entry_ids
-    # All at once: Navidrome renumbers the entries after each removal
-    if done:
-        navidrome.api("DELETE", f"/api/playlist/{playlist_id}/tracks", query=[("id", entry_id) for entry_id in done])
+        done.add(track_id)
+    # Listed again: an entry's id is its place in the playlist, and the user may have edited it while the tracks moved. All
+    # at once, since Navidrome renumbers the entries after each removal
+    entry_ids = [str(entry["id"]) for entry in list_entries(navidrome, playlist_id) if entry["mediaFileId"] in done] if done else []
+    if entry_ids:
+        navidrome.api("DELETE", f"/api/playlist/{playlist_id}/tracks", query=[("id", entry_id) for entry_id in entry_ids])
     return left
 
 

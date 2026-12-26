@@ -643,3 +643,24 @@ def test_a_trashed_track_copied_back_keeps_its_entry_once_the_trash_is_deleted(e
     env.run(frequent=True)
     assert not old.exists()
     assert env.state.deleted_missing == []
+
+
+def test_a_playlist_edited_while_its_tracks_move_loses_only_the_trashed_ones(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("x", "y", "z"):
+        (env.main / f"{name}.flac").write_bytes(b"x")
+
+    def numbered(*names: str) -> list[dict[str, object]]:
+        """The playlist's entries, whose ids are their places in it, as in Navidrome."""
+        return [{"id": str(place), "mediaFileId": name, "libraryId": 1, "path": f"{name}.flac"} for place, name in enumerate(names, 1)]
+
+    env.state.entries = numbered("x", "y")
+    real_move = navidrome_upkeep.move_file
+
+    def move_while_the_user_edits(source: pathlib.Path, target: pathlib.Path) -> None:
+        real_move(source, target)
+        env.state.entries = numbered("z", "y")
+
+    monkeypatch.setattr(navidrome_upkeep, "move_file", move_while_the_user_edits)
+    env.run(frequent=True)
+    assert [entry["mediaFileId"] for entry in env.state.entries] == ["z"]
+    assert (env.main / "z.flac").exists()
