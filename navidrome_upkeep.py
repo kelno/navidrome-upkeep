@@ -35,6 +35,7 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import http
 import json
 import logging
 import pathlib
@@ -45,6 +46,7 @@ import subprocess
 import time
 import tomllib
 import typing
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -55,6 +57,9 @@ CLIENT_NAME = "navidrome-upkeep"
 SUBSONIC_API_VERSION = "1.16.1"
 HTTP_TIMEOUT_SECONDS = 60
 SCAN_POLL_SECONDS = 10
+# How often a scan or a removal that Navidrome fails is tried in all: its database may only be busy, and a weekly run that
+# fails costs a week of discovery
+ATTEMPTS = 3
 # Navidrome's API pages its lists: one page is enough for a playlist or the missing files
 PAGE_END = 5000
 # Keys of the login file, shared with Explo
@@ -606,15 +611,20 @@ def scan(navidrome: Navidrome, targets: list[str], timeout_minutes: int) -> None
     if is_scanning(navidrome):
         logger.info("Waiting for the scan Navidrome is already running")
         wait_for_scan(navidrome, deadline, "the scan already running")
-    logger.info("Rescanning %s", ", ".join(targets))
-    navidrome.subsonic("startScan", query=[("target", target) for target in targets])
-    time.sleep(SCAN_POLL_SECONDS)
-    wait_for_scan(navidrome, deadline, f"its scan of {', '.join(targets)}")
-    # A scan that worked clears the error of an earlier one
-    if error := scan_status(navidrome).get("error"):
-        msg = f"Navidrome's scan of {', '.join(targets)} failed: {error}"
-        raise RuntimeError(msg)
-    logger.info("Rescanned %s", ", ".join(targets))
+    error: object = None
+    for attempt in range(1, ATTEMPTS + 1):
+        logger.info("Rescanning %s", ", ".join(targets))
+        navidrome.subsonic("startScan", query=[("target", target) for target in targets])
+        time.sleep(SCAN_POLL_SECONDS)
+        wait_for_scan(navidrome, deadline, f"its scan of {', '.join(targets)}")
+        # A scan that worked clears the error of an earlier one
+        error = scan_status(navidrome).get("error")
+        if not error:
+            logger.info("Rescanned %s", ", ".join(targets))
+            return
+        logger.warning("Navidrome's scan failed (attempt %d of %d): %s", attempt, ATTEMPTS, error)
+    msg = f"Navidrome's scan of {', '.join(targets)} failed {ATTEMPTS} times: {error}"
+    raise RuntimeError(msg)
 
 
 def scan_pending(navidrome: Navidrome, pending_scan: pathlib.Path, timeout_minutes: int, folders: dict[int, pathlib.Path]) -> None:
@@ -662,10 +672,23 @@ def delete_missing(navidrome: Navidrome, ids: list[str]) -> None:
     Args:
         navidrome: The logged-in API.
         ids: The tracks' ids; none, nothing happens.
+
+    Raises:
+        urllib.error.URLError: Navidrome failed or refused it.
     """
     # Without ids, Navidrome would remove every missing track (D-04)
-    if ids:
-        navidrome.api("DELETE", "/api/missing", query=[("id", song_id) for song_id in ids])
+    if not ids:
+        return
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            navidrome.api("DELETE", "/api/missing", query=[("id", song_id) for song_id in ids])
+        except urllib.error.HTTPError as error:
+            if error.code != http.HTTPStatus.INTERNAL_SERVER_ERROR or attempt == ATTEMPTS:
+                raise
+            logger.warning("Navidrome failed to remove missing tracks (attempt %d of %d): %s", attempt, ATTEMPTS, error)
+            time.sleep(SCAN_POLL_SECONDS)
+        else:
+            return
 
 
 def list_day_folders(trash: pathlib.Path) -> dict[datetime.date, pathlib.Path]:

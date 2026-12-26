@@ -43,6 +43,19 @@ class FakeState:
     deleted_missing: list[str] = dataclasses.field(default_factory=list)
     unlisted: list[str] = dataclasses.field(default_factory=list)
     calls: int = 0
+    # How many removals of missing entries fail, as when a scan still holds the database
+    failing_removals: int = 0
+
+
+def find_songs(state: FakeState, query: dict[str, list[str]]) -> list[dict[str, object]]:
+    """The main library's tracks by the start of their path, or the discovery library's starred ones."""
+    if query["library_id"] == ["1"]:
+        return [{"libraryId": 1, "path": path} for path in state.known if path.startswith(query["path"][0])]
+    return [
+        {"libraryId": 2, "starred": True, "path": path, "missing": path in state.starred_missing}
+        for path in state.starred
+        if "missing" not in query or query["missing"] == [str(path in state.starred_missing).lower()]
+    ]
 
 
 def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -74,6 +87,11 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
                 # Without ids, the real Navidrome would remove every missing track
                 assert url.path == "/api/missing", url.path
                 assert ids, "DELETE /api/missing without ids"
+                if state.failing_removals:
+                    state.failing_removals -= 1
+                    self.send_response(500)
+                    self.end_headers()
+                    return
                 state.deleted_missing += ids
             self.send_response(200)
             self.send_header("Content-Length", "0")
@@ -609,7 +627,7 @@ def test_a_scan_that_failed_is_done_again_by_the_next_run(env: Env) -> None:
     env.state.starred = []
     env.state.scan_error = ""
     env.run(frequent=True)
-    assert env.state.scans == [["2:", "1:_to-sort"]] * 2
+    assert env.state.scans == [["2:", "1:_to-sort"]] * (navidrome_upkeep.ATTEMPTS + 1)
 
 
 def test_an_older_failed_scan_does_not_stop_a_run(env: Env) -> None:
@@ -664,6 +682,24 @@ def test_a_playlist_edited_while_its_tracks_move_loses_only_the_trashed_ones(env
     env.run(frequent=True)
     assert [entry["mediaFileId"] for entry in env.state.entries] == ["z"]
     assert (env.main / "z.flac").exists()
+
+
+def test_a_removal_of_missing_entries_that_fails_once_does_not_fail_the_run(env: Env) -> None:
+    env.state.missing = [{"id": "b", "libraryId": 2, "path": "Weekly/b.flac"}]
+    env.state.failing_removals = 1
+    env.run(frequent=False)
+    assert env.state.deleted_missing == ["b"]
+
+
+def test_a_scan_that_fails_once_does_not_fail_the_run(env: Env) -> None:
+    errors = ["", "database is locked"]
+
+    def work(_targets: list[str]) -> None:
+        env.state.scan_error = errors.pop() if errors else ""
+
+    env.state.on_scan = work
+    env.run(frequent=False)
+    assert list(env.discovery.iterdir()) == []
 
 
 def test_a_pending_scan_of_a_library_navidrome_no_longer_has_is_dropped(env: Env, caplog: pytest.LogCaptureFixture) -> None:
