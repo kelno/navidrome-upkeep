@@ -6,7 +6,7 @@ never deletes anything. This script, run with its TOML settings file as argument
 
 1. Log in to Navidrome as the user in the login file (Explo's own env file), whose stars count.
 2. If a delete playlist is set: move every track of that playlist, whatever its library, to today's trash folder, at its
-   path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), then take it out of the playlist.
+   path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), and out of the playlist.
 3. Move every starred track of the discovery library to the keep folder, inside the main library, keeping its
    subfolders.
 4. Weekly only: delete everything left in the discovery folder, except a track that couldn't be trashed or kept, which
@@ -177,13 +177,14 @@ class Navidrome:
             content = response.read()
         return json.loads(content) if content else None
 
-    def api(self, method: str, path: str, query: list[tuple[str, str]] | None = None) -> object:
+    def api(self, method: str, path: str, query: list[tuple[str, str]] | None = None, body: Json | None = None) -> object:
         """Call Navidrome's own API as the logged-in user.
 
         Args:
             method: The HTTP method.
             path: The path, such as `/api/song`.
             query: Query parameters, repeated keys allowed.
+            body: What to send, as JSON.
 
         Returns:
             The decoded JSON answer, or None for an empty one.
@@ -191,7 +192,7 @@ class Navidrome:
         Raises:
             urllib.error.URLError: The call failed, an HTTP error included.
         """
-        return self._request(method, path, query=query)
+        return self._request(method, path, body=body, query=query)
 
     def subsonic(self, endpoint: str, query: list[tuple[str, str]] | None = None) -> Json:
         """Call the Subsonic API with token authentication.
@@ -450,9 +451,39 @@ def read_playlist(navidrome: Navidrome, name: str, owner: str) -> tuple[str, lis
     # An admin sees every user's playlists: only the owner's counts
     owned = [playlist for playlist in playlists if playlist.get("name") == name and playlist.get("ownerName") == owner]
     if not owned:
+        # Perhaps a mistyped name, which would otherwise look like nothing to delete
+        logger.warning("No playlist %r of the user %r", name, owner)
         return None
+    if len(owned) > 1:
+        logger.warning("%d playlists %r of the user %r: only the first one counts", len(owned), name, owner)
     playlist_id = str(owned[0]["id"])
     return playlist_id, typing.cast("list[Json]", navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=query))
+
+
+def move_to_trash(
+    moves: dict[pathlib.Path, tuple[list[str], str, str]], day_folder: pathlib.Path, pending_scan: pathlib.Path
+) -> dict[pathlib.Path, str]:
+    """Move tracks to a day's trash folder, each at its path on the server.
+
+    Args:
+        moves: The tracks: for each one, its entries in the delete playlist, its id and its folder, as a scan target.
+        day_folder: The day's trash folder.
+        pending_scan: The pending scans file.
+
+    Returns:
+        The ids of the tracks that couldn't be moved, by path.
+    """
+    failed: dict[pathlib.Path, str] = {}
+    for source, (_, track_id, scan_target) in moves.items():
+        add_pending_scans(pending_scan, [scan_target])
+        try:
+            move_file(source, day_folder / source.relative_to("/"))
+        except OSError:
+            logger.exception("Couldn't trash %s, back in the playlist for the next run", source)
+            failed[source] = track_id
+            continue
+        logger.info("Trashed %s", source)
+    return failed
 
 
 def trash_listed(
@@ -462,9 +493,13 @@ def trash_listed(
     trash: pathlib.Path,
     pending_scan: pathlib.Path,
 ) -> set[pathlib.Path]:
-    """Move each track of the delete playlist to today's trash folder, then take them out of the playlist.
+    """Take the tracks of the delete playlist out of it, and move them to today's trash folder.
 
-    A track that can't be moved stays in the playlist, for the next run.
+    A track that can't be moved is put back in the playlist, for the next run.
+
+    They leave the playlist first because Navidrome can give the entry of a file that's gone to a copy of it elsewhere: after
+    a run cut short in between, the next one would trash that copy. This way round, a run cut short only forgets to trash
+    (D-03).
 
     Args:
         navidrome: The logged-in API.
@@ -484,7 +519,7 @@ def trash_listed(
     day_folder = trash / today().isoformat()
     done: list[str] = []
     # A playlist can hold a track twice
-    moves: dict[pathlib.Path, tuple[list[str], str]] = {}
+    moves: dict[pathlib.Path, tuple[list[str], str, str]] = {}
     for entry in entries:
         library = folders.get(typing.cast("int", entry.get("libraryId")))
         if library is None:
@@ -493,7 +528,7 @@ def trash_listed(
         source = inside(library / typing.cast("str", entry["path"]), library)
         scan_target = f"{entry['libraryId']}:{source.parent.relative_to(library.resolve()).as_posix()}"
         if not is_gone(source):
-            entry_ids, _ = moves.setdefault(source, ([], scan_target))
+            entry_ids, _, _ = moves.setdefault(source, ([], str(entry["mediaFileId"]), scan_target))
             entry_ids.append(str(entry["id"]))
         elif entry.get("missing"):
             logger.info("Not on disk, taken out of the playlist: %s", source)
@@ -504,25 +539,21 @@ def trash_listed(
             logger.info("Not on disk, left in the playlist for the next run, after a rescan of its folder: %s", source)
             add_pending_scans(pending_scan, [scan_target])
     left: set[pathlib.Path] = set()
-    for source, (entry_ids, scan_target) in moves.items():
+    for source, (entry_ids, _, _) in list(moves.items()):
         target = day_folder / source.relative_to("/")
         if not is_gone(target):
             logger.warning("Already in today's trash, left in the playlist: %s", target)
             left.add(source)
+            del moves[source]
             continue
-        add_pending_scans(pending_scan, [scan_target])
-        try:
-            move_file(source, target)
-        except OSError:
-            logger.exception("Couldn't trash %s, left in the playlist", source)
-            left.add(source)
-            continue
-        logger.info("Trashed %s", source)
         done += entry_ids
-    # All at once: Navidrome renumbers the entries after each removal
+    # All at once: an entry's id is its place in the playlist, so Navidrome renumbers them after each removal
     if done:
         navidrome.api("DELETE", f"/api/playlist/{playlist_id}/tracks", query=[("id", entry_id) for entry_id in done])
-    return left
+    failed = move_to_trash(moves, day_folder, pending_scan)
+    if failed:
+        navidrome.api("POST", f"/api/playlist/{playlist_id}/tracks", body={"ids": list(failed.values())})
+    return left | failed.keys()
 
 
 def empty_folder(folder: pathlib.Path, spared: set[pathlib.Path]) -> None:

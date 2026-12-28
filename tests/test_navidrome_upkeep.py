@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import threading
 import typing
+import urllib.error
 import urllib.parse
 
 import pytest
@@ -39,7 +40,26 @@ class FakeState:
     scans: list[list[str]] = dataclasses.field(default_factory=list)
     deleted_missing: list[str] = dataclasses.field(default_factory=list)
     unlisted: list[str] = dataclasses.field(default_factory=list)
+    # The entries taken out of the delete playlist, by track id: what adding a track again brings back
+    taken_out: dict[object, dict[str, object]] = dataclasses.field(default_factory=dict)
+    refuses_removals: bool = False
+    playlists_of_owner: int = 1
     calls: int = 0
+
+    def playlists(self) -> list[dict[str, str]]:
+        """The delete playlists: the one holding `entries`, others of the same user, and one of the other user."""
+        other = OTHER_USER if self.playlist_owner == USERNAME else USERNAME
+        own = [PLAYLIST_ID] + ["P2"] * (self.playlists_of_owner - 1)
+        return [{"id": "P0", "name": "delete", "ownerName": other}] + [
+            {"id": playlist_id, "name": "delete", "ownerName": self.playlist_owner} for playlist_id in own
+        ]
+
+    def take_out(self, ids: list[str]) -> None:
+        """Take entries out of the delete playlist, unless it refuses."""
+        if not self.refuses_removals:
+            self.unlisted += ids
+            self.taken_out |= {entry["mediaFileId"]: entry for entry in self.entries if entry["id"] in ids}
+            self.entries = [entry for entry in self.entries if entry["id"] not in ids]
 
 
 def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -58,6 +78,11 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             state.calls += 1
+            if self.path == f"/api/playlist/{PLAYLIST_ID}/tracks":
+                ids = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["ids"]
+                state.entries += [state.taken_out[track_id] for track_id in ids]
+                self.send({"added": len(ids)})
+                return
             self.send({"token": "token"})
 
         def do_DELETE(self) -> None:
@@ -65,14 +90,13 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
             url = urllib.parse.urlparse(self.path)
             ids = urllib.parse.parse_qs(url.query).get("id", [])
             if url.path == f"/api/playlist/{PLAYLIST_ID}/tracks":
-                state.unlisted += ids
-                state.entries = [entry for entry in state.entries if entry["id"] not in ids]
+                state.take_out(ids)
             else:
                 # Without ids, the real Navidrome would remove every missing track
                 assert url.path == "/api/missing", url.path
                 assert ids, "DELETE /api/missing without ids"
                 state.deleted_missing += ids
-            self.send_response(200)
+            self.send_response(500 if state.refuses_removals else 200)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -84,10 +108,7 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
                 "/api/library": [{"id": 1, "path": MAIN_NAVIDROME_PATH}, {"id": 2, "path": state.discovery_path}],
                 "/api/song": [{"libraryId": 2, "starred": True, "path": path} for path in state.starred],
                 "/api/missing": state.missing,
-                "/api/playlist": [
-                    {"id": "P0", "name": "delete", "ownerName": OTHER_USER if state.playlist_owner == USERNAME else USERNAME},
-                    {"id": PLAYLIST_ID, "name": "delete", "ownerName": state.playlist_owner},
-                ],
+                "/api/playlist": state.playlists(),
                 "/api/playlist/P0/tracks": [],
                 f"/api/playlist/{PLAYLIST_ID}/tracks": state.entries,
                 "/rest/getScanStatus": {"subsonic-response": {"status": "ok", "scanStatus": {"scanning": state.scanning}}},
@@ -307,6 +328,40 @@ def test_only_the_owners_delete_playlist_counts(env: Env, setting: str, playlist
     env.run(frequent=True)
     assert track.exists()
     assert not env.state.unlisted
+
+
+def test_a_run_that_cannot_change_the_playlist_moves_nothing(env: Env) -> None:
+    track = list_main_track(env)
+    env.state.refuses_removals = True
+    with pytest.raises(urllib.error.HTTPError):
+        env.run(frequent=True)
+    assert track.exists()
+    assert env.state.entries
+
+
+def test_a_run_cut_short_after_a_move_leaves_no_entry_of_a_gone_file(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    track = list_main_track(env)
+    move_file = navidrome_upkeep.move_file
+
+    def move_then_stop(source: pathlib.Path, target: pathlib.Path) -> None:
+        move_file(source, target)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(navidrome_upkeep, "move_file", move_then_stop)
+    with pytest.raises(KeyboardInterrupt):
+        env.run(frequent=True)
+    assert not track.exists()
+    # Navidrome could give it to a copy elsewhere, which the next run would trash
+    assert env.state.entries == []
+
+
+def test_a_delete_playlist_not_found_or_found_twice_is_said(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    env.state.playlists_of_owner = 2
+    env.run(frequent=True)
+    assert "2 playlists 'delete' of the user 'user'" in caplog.text
+    env.settings_file.write_text(env.settings_file.read_text() + 'delete_playlist_owner = "Assistant"\n')
+    env.run(frequent=True)
+    assert "No playlist 'delete' of the user 'Assistant'" in caplog.text
 
 
 def test_an_owner_without_a_delete_playlist_is_refused(env: Env) -> None:
