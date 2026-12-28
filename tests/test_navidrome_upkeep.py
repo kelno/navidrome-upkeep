@@ -40,8 +40,6 @@ class FakeState:
     scans: list[list[str]] = dataclasses.field(default_factory=list)
     deleted_missing: list[str] = dataclasses.field(default_factory=list)
     unlisted: list[str] = dataclasses.field(default_factory=list)
-    # The entries taken out of the delete playlist, by track id: what adding a track again brings back
-    taken_out: dict[object, dict[str, object]] = dataclasses.field(default_factory=dict)
     refuses_removals: bool = False
     playlists_of_owner: int = 1
     calls: int = 0
@@ -58,7 +56,6 @@ class FakeState:
         """Take entries out of the delete playlist, unless it refuses."""
         if not self.refuses_removals:
             self.unlisted += ids
-            self.taken_out |= {entry["mediaFileId"]: entry for entry in self.entries if entry["id"] in ids}
             self.entries = [entry for entry in self.entries if entry["id"] not in ids]
 
 
@@ -78,11 +75,6 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             state.calls += 1
-            if self.path == f"/api/playlist/{PLAYLIST_ID}/tracks":
-                ids = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["ids"]
-                state.entries += [state.taken_out[track_id] for track_id in ids]
-                self.send({"added": len(ids)})
-                return
             self.send({"token": "token"})
 
         def do_DELETE(self) -> None:
@@ -355,6 +347,19 @@ def test_a_run_cut_short_after_a_move_leaves_no_entry_of_a_gone_file(env: Env, m
     assert env.state.entries == []
 
 
+def test_a_pending_scan_that_cannot_be_written_forgets_no_track(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    track = list_main_track(env)
+
+    def disk_full(_pending_scan: pathlib.Path, _targets: list[str]) -> None:
+        raise OSError(errno.ENOSPC, "No space left")
+
+    monkeypatch.setattr(navidrome_upkeep, "add_pending_scans", disk_full)
+    with pytest.raises(OSError, match="No space left"):
+        env.run(frequent=True)
+    assert track.exists()
+    assert env.state.entries
+
+
 def test_a_delete_playlist_not_found_or_found_twice_is_said(env: Env, caplog: pytest.LogCaptureFixture) -> None:
     env.state.playlists_of_owner = 2
     env.run(frequent=True)
@@ -480,7 +485,9 @@ def test_a_track_twice_in_the_playlist_is_trashed_once(env: Env, caplog: pytest.
     assert "Couldn't trash" not in caplog.text
 
 
-def test_a_copy_cut_short_leaves_the_track_and_the_rest_goes_on(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_copy_cut_short_leaves_the_track_and_the_rest_goes_on(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     (env.main / "x.flac").write_bytes(b"x")
     env.state.entries = [entry("x.flac")]
 
@@ -491,7 +498,9 @@ def test_a_copy_cut_short_leaves_the_track_and_the_rest_goes_on(env: Env, monkey
     monkeypatch.setattr(shutil, "copyfile", copy_nothing)
     env.run(frequent=False)
     assert (env.main / "x.flac").exists()
-    assert env.state.entries
+    # Out of the playlist for good: Navidrome could give the entry of a gone file to a copy elsewhere
+    assert env.state.entries == []
+    assert "to be added to the playlist again" in caplog.text
     # The weekly run got to its end
     assert list(env.discovery.iterdir()) == []
 
@@ -527,7 +536,7 @@ def test_the_weekly_run_spares_a_discovery_track_it_could_not_trash(
         patched.setattr(shutil, "copyfile", copy_nothing)
         env.run(frequent=False)
     assert [file.name for file in env.discovery.rglob("*") if file.is_file()] == ["a.flac"]
-    assert env.state.entries
+    env.state.entries = [entry("Weekly/a.flac", library=2)]
     env.run(frequent=False)
     day_folder = env.trash / navidrome_upkeep.today().isoformat()
     assert (day_folder / (env.discovery / "Weekly/a.flac").resolve().relative_to("/")).read_bytes() == b"a" * 100
