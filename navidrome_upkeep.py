@@ -4,9 +4,9 @@
 Explo (https://github.com/LumePart/Explo) downloads a weekly discovery playlist into a Navidrome library of its own, and
 never deletes anything. This script, run with its TOML settings file as argument (see `Settings`), does the rest:
 
-1. Log in to Navidrome as the user in the login file (Explo's own env file), whose stars and playlists count.
-2. If a delete playlist is set: move every track of that playlist of the user, whatever its library, to today's trash
-   folder, at its path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), then take it out of the playlist.
+1. Log in to Navidrome as the user in the login file (Explo's own env file), whose stars count.
+2. If a delete playlist is set: move every track of that playlist, whatever its library, to today's trash folder, at its
+   path on the server (`<trash>/2026-11-20/mnt/music/Artist/x.flac`), then take it out of the playlist.
 3. Move every starred track of the discovery library to the keep folder, inside the main library, keeping its
    subfolders.
 4. Weekly only: delete everything left in the discovery folder, except a track that couldn't be trashed or kept, which
@@ -67,7 +67,10 @@ type Json = dict[str, object]
 
 @dataclasses.dataclass(frozen=True)
 class Settings:
-    """The TOML settings file. Every key is required except `delete_playlist` and `trash_path`, set together or not."""
+    """The TOML settings file. Every key is required but the three about deleting.
+
+    `delete_playlist` and `trash_path` are set together or not, and `delete_playlist_owner` needs them.
+    """
 
     # Navidrome's address, as reached from where the script runs
     navidrome_url: str
@@ -90,8 +93,10 @@ class Settings:
     pending_scan_file: pathlib.Path
     # Days a trashed track waits before it's deleted
     trash_days: int
-    # The user's playlist whose tracks are trashed, and the trash folder, outside every library
+    # The playlist whose tracks are trashed, and the trash folder, outside every library
     delete_playlist: str | None
+    # The Navidrome user the delete playlist belongs to. None: the user the script logs in as
+    delete_playlist_owner: str | None
     trash_path: pathlib.Path | None
 
     @classmethod
@@ -106,13 +111,17 @@ class Settings:
 
         Raises:
             KeyError: A required key is missing.
-            ValueError: Only one of `delete_playlist` and `trash_path` is set.
+            ValueError: Only one of `delete_playlist` and `trash_path` is set, or `delete_playlist_owner` is set without them.
         """
         data = tomllib.loads(path.read_text())
         trash_path = data.get("trash_path")
         delete_playlist = data.get("delete_playlist")
         if (trash_path is None) != (delete_playlist is None):
             msg = f"{path}: set both delete_playlist and trash_path, or neither"
+            raise ValueError(msg)
+        delete_playlist_owner = data.get("delete_playlist_owner")
+        if delete_playlist_owner is not None and delete_playlist is None:
+            msg = f"{path}: delete_playlist_owner needs delete_playlist and trash_path"
             raise ValueError(msg)
         return cls(
             navidrome_url=data["navidrome_url"],
@@ -127,6 +136,7 @@ class Settings:
             pending_scan_file=pathlib.Path(data["pending_scan_file"]),
             trash_days=data["trash_days"],
             delete_playlist=delete_playlist,
+            delete_playlist_owner=delete_playlist_owner,
             trash_path=pathlib.Path(trash_path) if trash_path is not None else None,
         )
 
@@ -423,16 +433,42 @@ def keep_starred(
     return left
 
 
+def read_playlist(navidrome: Navidrome, name: str, owner: str) -> tuple[str, list[Json]] | None:
+    """Read a user's playlist.
+
+    Args:
+        navidrome: The logged-in API.
+        name: The playlist's name.
+        owner: The user it belongs to.
+
+    Returns:
+        The playlist's id and entries, or None if the user has no such playlist. Each entry has its own id, for its place in
+        the playlist, plus the track's fields.
+    """
+    query = [("_start", "0"), ("_end", str(PAGE_END))]
+    playlists = typing.cast("list[Json]", navidrome.api("GET", "/api/playlist", query=query))
+    # An admin sees every user's playlists: only the owner's counts
+    owned = [playlist for playlist in playlists if playlist.get("name") == name and playlist.get("ownerName") == owner]
+    if not owned:
+        return None
+    playlist_id = str(owned[0]["id"])
+    return playlist_id, typing.cast("list[Json]", navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=query))
+
+
 def trash_listed(
-    navidrome: Navidrome, playlist_name: str, folders: dict[int, pathlib.Path], trash: pathlib.Path, pending_scan: pathlib.Path
+    navidrome: Navidrome,
+    playlist: tuple[str, list[Json]],
+    folders: dict[int, pathlib.Path],
+    trash: pathlib.Path,
+    pending_scan: pathlib.Path,
 ) -> set[pathlib.Path]:
-    """Move each track of the user's delete playlist to today's trash folder, then take them out of the playlist.
+    """Move each track of the delete playlist to today's trash folder, then take them out of the playlist.
 
     A track that can't be moved stays in the playlist, for the next run.
 
     Args:
         navidrome: The logged-in API.
-        playlist_name: The name of the user's delete playlist.
+        playlist: The delete playlist's id and entries.
         folders: Each library's folder, by library id.
         trash: The trash folder.
         pending_scan: The pending scans file.
@@ -444,16 +480,7 @@ def trash_listed(
         RuntimeError: A track's path leads out of its library.
         OSError: A library can't be read.
     """
-    playlists = typing.cast("list[Json]", navidrome.api("GET", "/api/playlist", query=[("_start", "0"), ("_end", str(PAGE_END))]))
-    # An admin sees every user's playlists: only the user's own counts
-    own = [playlist for playlist in playlists if playlist.get("name") == playlist_name and playlist.get("ownerName") == navidrome.username]
-    if not own:
-        return set()
-    playlist_id = str(own[0]["id"])
-    # Each entry has its own id, for its place in the playlist, plus the track's fields
-    entries = typing.cast(
-        "list[Json]", navidrome.api("GET", f"/api/playlist/{playlist_id}/tracks", query=[("_start", "0"), ("_end", str(PAGE_END))])
-    )
+    playlist_id, entries = playlist
     day_folder = trash / today().isoformat()
     done: list[str] = []
     # A playlist can hold a track twice
@@ -789,7 +816,9 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         # Before the starred tracks move: a track both starred and to delete is trashed
         left: set[pathlib.Path] = set()
         if settings.delete_playlist is not None and settings.trash_path is not None:
-            left = trash_listed(navidrome, settings.delete_playlist, folders, settings.trash_path, settings.pending_scan_file)
+            playlist = read_playlist(navidrome, settings.delete_playlist, settings.delete_playlist_owner or username)
+            if playlist is not None:
+                left = trash_listed(navidrome, playlist, folders, settings.trash_path, settings.pending_scan_file)
         keep_targets = [f"{discovery_id}:", f"{main_id}:{settings.keep_path.relative_to(settings.main_library_path).as_posix()}"]
         left |= keep_starred(navidrome, discovery_id, settings, keep_targets, left)
         if not frequent:

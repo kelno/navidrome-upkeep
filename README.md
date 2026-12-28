@@ -6,7 +6,7 @@ A companion script for [Explo](https://github.com/LumePart/Explo) and [Navidrome
 
 - **keeps what you star**: every few minutes, it moves the discovery tracks you starred to a folder of your main library (a "to sort" folder, say): the star is only the signal;
 - **empties the discovery library** before each weekly run, once the starred tracks are safe;
-- **deletes from any player** (optional): add a track to a playlist of yours, such as `delete`, and within minutes it moves to a dated trash folder outside your libraries, where it stays 30 days (or what you set) before it's deleted for good.
+- **deletes from any player** (optional): add a track to a playlist, such as `delete`, and within minutes it moves to a dated trash folder outside your libraries, where it stays 30 days (or what you set) before it's deleted for good.
 
 Written against Navidrome 0.64, with the discovery folder added as a second library. Standard library only: Python 3.13 or later, on Linux (it uses `fcntl` and `systemctl`).
 
@@ -25,13 +25,13 @@ Navidrome only notices a moved file when it rescans. The script rescans only the
 
 ## Settings
 
-A TOML file. Every key is required, except `delete_playlist` and `trash_path`, which go together.
+A TOML file. Every key is required, except `delete_playlist` and `trash_path`, which go together, and `delete_playlist_owner`.
 
 ```toml
 # Navidrome's address
 navidrome_url = "http://127.0.0.1:4533"
-# Explo's env file: the script logs in with its SYSTEM_USERNAME and SYSTEM_PASSWORD. Stars and playlists are per
-# user, and that user must be a Navidrome admin (the script lists libraries, starts scans and removes missing files)
+# Explo's env file: the script logs in with its SYSTEM_USERNAME and SYSTEM_PASSWORD. Stars are per user,
+# and that user must be a Navidrome admin (the script lists libraries, starts scans and removes missing files)
 login_file = "/srv/explo/env"
 # Explo's download folder, added to Navidrome as a library of its own
 discovery_path = "/srv/explo/discovery"
@@ -49,10 +49,14 @@ lock_file = "/srv/explo/navidrome-upkeep.lock"
 pending_scan_file = "/srv/explo/navidrome-upkeep.pending-scan"
 # Days a deleted track waits in the trash
 trash_days = 30
-# Deleting (optional): the user's playlist, and the trash folder, outside every Navidrome library. The trash is best
+# Deleting (optional): the playlist, and the trash folder, outside every Navidrome library. The trash is best
 # on the same drive as the main library, so that a move is a rename
 delete_playlist = "delete"
 trash_path = "/mnt/music-trash"
+# The Navidrome user that playlist belongs to (optional): without it, the one the script logs in as. To share the
+# playlist with an account that isn't an admin, such as an assistant's, make it that account's: Navidrome lets a user
+# add tracks to their own playlists only, and an admin to anyone's
+delete_playlist_owner = "assistant"
 ```
 
 Every library other than the main one must be at the same path for the script and for Navidrome.

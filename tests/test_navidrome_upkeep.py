@@ -21,6 +21,7 @@ import navidrome_upkeep
 USERNAME = "user"
 MAIN_NAVIDROME_PATH = "/music"
 PLAYLIST_ID = "P1"
+OTHER_USER = "assistant"
 
 
 @dataclasses.dataclass
@@ -30,6 +31,8 @@ class FakeState:
     discovery_path: str
     starred: list[str] = dataclasses.field(default_factory=list)
     scanning: bool = False
+    # The user whose delete playlist holds `entries`; the other one's is empty
+    playlist_owner: str = USERNAME
     entries: list[dict[str, object]] = dataclasses.field(default_factory=list)
     missing: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # Recorded calls
@@ -82,9 +85,10 @@ def make_handler(state: FakeState) -> type[http.server.BaseHTTPRequestHandler]:
                 "/api/song": [{"libraryId": 2, "starred": True, "path": path} for path in state.starred],
                 "/api/missing": state.missing,
                 "/api/playlist": [
-                    {"id": "P0", "name": "delete", "ownerName": "someone else"},
-                    {"id": PLAYLIST_ID, "name": "delete", "ownerName": USERNAME},
+                    {"id": "P0", "name": "delete", "ownerName": OTHER_USER if state.playlist_owner == USERNAME else USERNAME},
+                    {"id": PLAYLIST_ID, "name": "delete", "ownerName": state.playlist_owner},
                 ],
+                "/api/playlist/P0/tracks": [],
                 f"/api/playlist/{PLAYLIST_ID}/tracks": state.entries,
                 "/rest/getScanStatus": {"subsonic-response": {"status": "ok", "scanStatus": {"scanning": state.scanning}}},
                 "/rest/startScan": {"subsonic-response": {"status": "ok"}},
@@ -276,6 +280,40 @@ def test_delete_playlist(env: Env) -> None:
     assert sorted(env.state.unlisted) == ["e1", "e2"]
     assert [entry["id"] for entry in env.state.entries] == ["e3"]
     assert env.state.scans == [["1:Artist/Album"]]
+
+
+def list_main_track(env: Env) -> pathlib.Path:
+    """Put a track in the main library and in the delete playlist, and give its path."""
+    track = env.main / "x.flac"
+    track.write_bytes(b"x")
+    env.state.entries = [{"id": "e1", "mediaFileId": "f1", "libraryId": 1, "path": "x.flac"}]
+    return track
+
+
+def test_a_delete_playlist_of_another_user(env: Env) -> None:
+    env.settings_file.write_text(env.settings_file.read_text() + f'delete_playlist_owner = "{OTHER_USER}"\n')
+    env.state.playlist_owner = OTHER_USER
+    track = list_main_track(env)
+    env.run(frequent=True)
+    assert not track.exists()
+    assert env.state.unlisted == ["e1"]
+
+
+@pytest.mark.parametrize(("setting", "playlist_owner"), [("", OTHER_USER), (f'delete_playlist_owner = "{OTHER_USER}"\n', USERNAME)])
+def test_only_the_owners_delete_playlist_counts(env: Env, setting: str, playlist_owner: str) -> None:
+    env.settings_file.write_text(env.settings_file.read_text() + setting)
+    env.state.playlist_owner = playlist_owner
+    track = list_main_track(env)
+    env.run(frequent=True)
+    assert track.exists()
+    assert not env.state.unlisted
+
+
+def test_an_owner_without_a_delete_playlist_is_refused(env: Env) -> None:
+    text = env.settings_file.read_text().replace('delete_playlist = "delete"\n', "").replace(f'trash_path = "{env.trash}"\n', "")
+    env.settings_file.write_text(text + f'delete_playlist_owner = "{OTHER_USER}"\n')
+    with pytest.raises(ValueError, match="delete_playlist_owner needs"):
+        env.settings()
 
 
 def test_old_trash_is_deleted_with_its_missing_tracks_only(env: Env) -> None:
