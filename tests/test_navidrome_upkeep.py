@@ -341,13 +341,24 @@ def test_a_failed_move_is_tried_again_until_it_works(env: Env, monkeypatch: pyte
     with monkeypatch.context() as patched:
         patched.setattr(navidrome_upkeep, "move_file", fail)
         for _ in range(2):
-            env.run(frequent=True)
+            # Said as a failure of the service, once the rest is done
+            with pytest.raises(RuntimeError, match="couldn't be trashed"):
+                env.run(frequent=True)
+            assert not (env.root / "pending").exists()
             assert track.exists()
             assert env.state.entries == []
     env.run(frequent=True)
     assert (day_folder / track.resolve().relative_to("/")).exists()
     assert not track.exists()
     assert not env.settings().pending_trash_file.exists()
+
+
+def test_a_pending_trash_file_that_is_not_valid_is_named(env: Env) -> None:
+    file = env.settings().pending_trash_file
+    file.write_text('{"/x.flac": "1:",}')
+    with pytest.raises(RuntimeError, match=f"{file} isn't valid JSON"):
+        env.run(frequent=True)
+    assert file.exists()
 
 
 def test_a_run_cut_short_before_a_move_trashes_at_the_next(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

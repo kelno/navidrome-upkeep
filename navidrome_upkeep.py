@@ -473,10 +473,21 @@ def read_pending_trash(pending_trash: pathlib.Path) -> dict[pathlib.Path, str]:
 
     Returns:
         For each track's path, its folder to rescan, as `<library id>:<folder in the library>`.
+
+    Raises:
+        RuntimeError: The file isn't valid: carrying on would forget its tracks.
+        OSError: The file can't be read.
     """
-    if not pending_trash.exists():
+    try:
+        content = pending_trash.read_text()
+    except FileNotFoundError:
         return {}
-    return {pathlib.Path(path): target for path, target in typing.cast("dict[str, str]", json.loads(pending_trash.read_text())).items()}
+    try:
+        tracks = typing.cast("dict[str, str]", json.loads(content))
+    except ValueError as error:
+        msg = f"{pending_trash} isn't valid JSON ({error}): correct it, or delete it to forget the tracks still to trash"
+        raise RuntimeError(msg) from error
+    return {pathlib.Path(path): target for path, target in tracks.items()}
 
 
 def write_pending_trash(pending_trash: pathlib.Path, tracks: dict[pathlib.Path, str]) -> None:
@@ -540,7 +551,7 @@ def take_from_playlist(
         navidrome.api("DELETE", f"/api/playlist/{playlist_id}/tracks", query=[("id", entry_id) for entry_id in done])
 
 
-def trash_pending(trash: pathlib.Path, settings: Settings) -> set[pathlib.Path]:
+def trash_pending(trash: pathlib.Path, settings: Settings) -> tuple[set[pathlib.Path], bool]:
     """Move the tracks of the pending trash file to today's trash folder, each at its path on the server.
 
     Args:
@@ -548,13 +559,14 @@ def trash_pending(trash: pathlib.Path, settings: Settings) -> set[pathlib.Path]:
         settings: The settings.
 
     Returns:
-        The tracks that couldn't be moved, left in place and in the file for the next run.
+        The tracks left in place and in the file, for the next run, and whether a move failed.
 
     Raises:
         OSError: A library can't be read.
     """
     day_folder = trash / today().isoformat()
     left: dict[pathlib.Path, str] = {}
+    failed = False
     pending = read_pending_trash(settings.pending_trash_file)
     for source, scan_target in pending.items():
         target = day_folder / source.relative_to("/")
@@ -571,11 +583,12 @@ def trash_pending(trash: pathlib.Path, settings: Settings) -> set[pathlib.Path]:
         except OSError:
             logger.exception("Couldn't trash %s, to be tried again at the next run", source)
             left[source] = scan_target
+            failed = True
             continue
         logger.info("Trashed %s", source)
     if left != pending:
         write_pending_trash(settings.pending_trash_file, left)
-    return set(left)
+    return set(left), failed
 
 
 def empty_folder(folder: pathlib.Path, spared: set[pathlib.Path]) -> None:
@@ -847,6 +860,9 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
         settings: The settings.
         frequent: Run as the frequent mode: skip the weekly steps, and do nothing while the weekly service runs, another
             run holds the lock or Navidrome scans.
+
+    Raises:
+        RuntimeError: In the frequent mode, once every step is done, a track couldn't be trashed.
     """
     # A frequent run never runs during the weekly run, Explo included (D-05)
     if frequent and not is_service_idle(settings.weekly_service):
@@ -868,11 +884,12 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
 
         # Before the starred tracks move: a track both starred and to delete is trashed
         left: set[pathlib.Path] = set()
+        failed = False
         if settings.delete_playlist is not None and settings.trash_path is not None:
             playlist = read_playlist(navidrome, settings.delete_playlist, settings.delete_playlist_owner or username)
             if playlist is not None:
                 take_from_playlist(navidrome, playlist, folders, settings)
-            left = trash_pending(settings.trash_path, settings)
+            left, failed = trash_pending(settings.trash_path, settings)
         keep_targets = [f"{discovery_id}:", f"{main_id}:{settings.keep_path.relative_to(settings.main_library_path).as_posix()}"]
         left |= keep_starred(navidrome, discovery_id, settings, keep_targets, left)
         if not frequent:
@@ -883,6 +900,11 @@ def upkeep(settings: Settings, *, frequent: bool) -> None:
             remove_missing(navidrome, discovery_id)
         if settings.trash_path is not None:
             empty_old_trash(navidrome, settings.trash_path, settings.trash_days, folders)
+        # Last, so that the rest is done, and so that whatever watches the service's failures tells the user, who no longer
+        # sees the track in the playlist. Not in the weekly mode, whose failure would skip Explo
+        if frequent and failed:
+            msg = "Tracks couldn't be trashed, and will be tried again: see above"
+            raise RuntimeError(msg)
 
 
 def main() -> None:
