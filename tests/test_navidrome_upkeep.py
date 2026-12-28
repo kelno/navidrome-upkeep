@@ -331,6 +331,39 @@ def test_a_run_that_cannot_change_the_playlist_moves_nothing(env: Env) -> None:
     assert env.state.entries
 
 
+def test_a_failed_move_is_tried_again_until_it_works(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    track = list_main_track(env)
+    day_folder = env.trash / navidrome_upkeep.today().isoformat()
+
+    def fail(_source: pathlib.Path, _target: pathlib.Path) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, "move_file", fail)
+        for _ in range(2):
+            env.run(frequent=True)
+            assert track.exists()
+            assert env.state.entries == []
+    env.run(frequent=True)
+    assert (day_folder / track.resolve().relative_to("/")).exists()
+    assert not track.exists()
+    assert not env.settings().pending_trash_file.exists()
+
+
+def test_a_run_cut_short_before_a_move_trashes_at_the_next(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    track = list_main_track(env)
+
+    def stop(_source: pathlib.Path, _target: pathlib.Path) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, "move_file", stop)
+        with pytest.raises(KeyboardInterrupt):
+            env.run(frequent=True)
+    env.run(frequent=True)
+    assert not track.exists()
+
+
 def test_a_run_cut_short_after_a_move_leaves_no_entry_of_a_gone_file(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     track = list_main_track(env)
     move_file = navidrome_upkeep.move_file
@@ -345,19 +378,25 @@ def test_a_run_cut_short_after_a_move_leaves_no_entry_of_a_gone_file(env: Env, m
     assert not track.exists()
     # Navidrome could give it to a copy elsewhere, which the next run would trash
     assert env.state.entries == []
+    monkeypatch.setattr(navidrome_upkeep, "move_file", move_file)
+    env.run(frequent=True)
+    assert not env.settings().pending_trash_file.exists()
 
 
-def test_a_pending_scan_that_cannot_be_written_forgets_no_track(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("written", ["add_pending_scans", "write_pending_trash"])
+def test_a_file_of_its_own_that_cannot_be_written_forgets_no_track(env: Env, monkeypatch: pytest.MonkeyPatch, written: str) -> None:
     track = list_main_track(env)
 
-    def disk_full(_pending_scan: pathlib.Path, _targets: list[str]) -> None:
+    def disk_full(*_args: object) -> None:
         raise OSError(errno.ENOSPC, "No space left")
 
-    monkeypatch.setattr(navidrome_upkeep, "add_pending_scans", disk_full)
-    with pytest.raises(OSError, match="No space left"):
-        env.run(frequent=True)
+    with monkeypatch.context() as patched:
+        patched.setattr(navidrome_upkeep, written, disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            env.run(frequent=True)
     assert track.exists()
-    assert env.state.entries
+    env.run(frequent=True)
+    assert not track.exists()
 
 
 def test_a_delete_playlist_not_found_or_found_twice_is_said(env: Env, caplog: pytest.LogCaptureFixture) -> None:
@@ -500,7 +539,7 @@ def test_a_copy_cut_short_leaves_the_track_and_the_rest_goes_on(
     assert (env.main / "x.flac").exists()
     # Out of the playlist for good: Navidrome could give the entry of a gone file to a copy elsewhere
     assert env.state.entries == []
-    assert "to be added to the playlist again" in caplog.text
+    assert "to be tried again at the next run" in caplog.text
     # The weekly run got to its end
     assert list(env.discovery.iterdir()) == []
 
@@ -536,7 +575,8 @@ def test_the_weekly_run_spares_a_discovery_track_it_could_not_trash(
         patched.setattr(shutil, "copyfile", copy_nothing)
         env.run(frequent=False)
     assert [file.name for file in env.discovery.rglob("*") if file.is_file()] == ["a.flac"]
-    env.state.entries = [entry("Weekly/a.flac", library=2)]
+    # Out of the playlist, and tried again all the same
+    assert env.state.entries == []
     env.run(frequent=False)
     day_folder = env.trash / navidrome_upkeep.today().isoformat()
     assert (day_folder / (env.discovery / "Weekly/a.flac").resolve().relative_to("/")).read_bytes() == b"a" * 100
